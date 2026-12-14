@@ -3,5 +3,6 @@ __pycache__/
 .vs/
 dist/
 wiki/
+test/
 
 *.exe

@@ -1,0 +1,973 @@
+"""
+splash
+启动动画与授权入口：粒子从四面飞入、拼装成 3D 枪械，点击后整屏碎裂进入主界面。
+
+Copyright (c) 2026 Lucrisect · github.com/Lucrisect
+"""
+
+import math
+import random
+
+import config
+from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QLinearGradient, QPainter,
+                           QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient)
+from PySide6.QtWidgets import QWidget
+
+from src.core.i18n import tr
+from src.ui import theme
+
+FRAME_IN = (1.10, 1.86)
+TITLE_IN = (1.72, 2.18)
+AUTH_IN = (2.10, 2.50)
+SCAN_START = 2.24
+SCAN_PERIOD = 2.9
+GRANT_DUR = 0.95
+STEP = 0.016
+
+FOCAL = 3.6
+DIST = 2.7
+BASE = 262.0
+GUN_LIFT = 36.0
+
+BUCKET_COLORS = (
+    (166, 100, 58, 198),
+    (188, 114, 66, 216),
+    (204, 126, 74, 228),
+    (222, 144, 88, 240),
+    (238, 168, 114, 250),
+    (250, 204, 166, 255),
+)
+BUCKET_WIDTHS = (1.3, 1.55, 1.85, 2.2, 2.6, 3.0)
+HOT = (250, 242, 232)
+
+# 授权行的箭头流动：每个字符相位错开，光块就从外侧往中间推。
+ARROW_FLOW = 1.25
+ARROW_LAG = 0.15
+PULSE_PERIOD = 1.7
+
+# 拼装落定后开始变形循环：转过去 → 变成狙击枪 → 转回来 → 变回步枪。
+MORPH_START = 2.6
+MORPH_CYCLE = 10.0
+MORPH_TURN = 0.40
+MORPH_TAIL = 0.10
+
+
+def _clamp(value, low=0.0, high=1.0):
+    return max(low, min(high, value))
+
+
+def _ease_out(value):
+    return 1.0 - (1.0 - value) ** 3
+
+
+def _smooth(value):
+    """两端导数为零的缓动。用它代替线性斜坡，速度才不会在终点突变。"""
+    return value * value * (3.0 - 2.0 * value)
+
+
+def _shape_mix(t):
+    """返回（变形量, 转体量）。两者都是平滑脉冲，接缝处导数为零。
+
+    一个周期里：先转起来，转到一半开始变形，变成狙击枪后停一会，
+    再转回来、变回步枪。转体脉冲比变形脉冲宽，所以看起来是「转着转着变了」。
+    """
+    if t < MORPH_START:
+        return 0.0, 0.0
+    phase = ((t - MORPH_START) % MORPH_CYCLE) / MORPH_CYCLE
+    mix = _smooth(_clamp((phase - 0.32) / 0.12)) * (1.0 - _smooth(_clamp((phase - 0.70) / 0.12)))
+    turn = _smooth(_clamp((phase - 0.22) / 0.20)) * (1.0 - _smooth(_clamp((phase - 0.80) / 0.20)))
+    return mix, turn
+
+
+def _halton(index, base):
+    """低差异序列。用它代替纯随机，表面就不会一块密一块空。"""
+    value, factor = 0.0, 1.0
+    while index > 0:
+        factor /= base
+        value += factor * (index % base)
+        index //= base
+    return value
+
+
+def _face_points(x0, x1, y0, y1, z0, z1, count, rng, shear=0.0):
+    """在盒体表面撒点。shear 让盒体沿 Y 方向倾斜，用于握把与弹匣。"""
+    dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+    area_x, area_y, area_z = dy * dz * 2.0, dx * dz * 2.0, dx * dy * 2.0
+    total = area_x + area_y + area_z or 1.0
+    points = []
+    for index in range(1, count + 1):
+        # 纯低差异序列会在薄板上排出可见的点阵，加一点抖动打散它。
+        u = _halton(index, 2) + rng.uniform(-0.06, 0.06)
+        v = _halton(index, 3) + rng.uniform(-0.06, 0.06)
+        w = _halton(index, 5) + rng.uniform(-0.06, 0.06)
+        u = _clamp(u)
+        v = _clamp(v)
+        w = _clamp(w)
+        side = v * 2.0 % 1.0
+        roll = u * total
+        if roll < area_x:
+            x = x0 if v < 0.5 else x1
+            y = y0 + (y1 - y0) * w
+            z = z0 + (z1 - z0) * side
+        elif roll < area_x + area_y:
+            y = y0 if v < 0.5 else y1
+            x = x0 + (x1 - x0) * w
+            z = z0 + (z1 - z0) * side
+        else:
+            z = z0 if v < 0.5 else z1
+            x = x0 + (x1 - x0) * w
+            y = y0 + (y1 - y0) * side
+        points.append((x + shear * (y - y0), y, z))
+    return points
+
+
+def _box_edges(x0, x1, y0, y1, z0, z1):
+    xs, ys, zs = (x0, x1), (y0, y1), (z0, z1)
+    edges = []
+    for y in ys:
+        for z in zs:
+            edges.append(((x0, y, z), (x1, y, z)))
+    for x in xs:
+        for z in zs:
+            edges.append(((x, y0, z), (x, y1, z)))
+    for x in xs:
+        for y in ys:
+            edges.append(((x, y, z0), (x, y, z1)))
+    return edges
+
+
+def _edge_split(edges, count):
+    """十二条棱各分几个点：按棱长加权，长棱才连得成线。
+
+    两把枪共用同一份分配结果——总点数必须一致，第 k 个点才对得上第 k 个点。
+    """
+    lengths = [math.dist(a, b) for a, b in edges]
+    total = sum(lengths) or 1.0
+    return [max(1, int(round(count * length / total))) for length in lengths]
+
+
+def _edge_points(edges, steps, rng, shear, y0):
+    """沿十二条棱等距布点。等距才能把轮廓连成线，随机撒只会散成一团。"""
+    points = []
+    for (a, b), count in zip(edges, steps):
+        for i in range(count):
+            t = _clamp((i + 0.5) / count + rng.uniform(-0.36, 0.36) / count)
+            x = a[0] + (b[0] - a[0]) * t
+            y = a[1] + (b[1] - a[1]) * t
+            z = a[2] + (b[2] - a[2]) * t
+            points.append((x + shear * (y - y0), y + rng.uniform(-0.0012, 0.0012), z))
+    return points
+
+
+# 两把枪共用同一套「部件槽位」：同一个槽位的第 k 个点，在两把枪里就是同一个点。
+# 变形时逐点插值即可，不需要重采样，也不会出现点乱窜。
+# 面点数只给到能填满即可，棱点数给得比面还多——粒子枪的辨识度全在棱线上。
+PART_SLOTS = (
+    (22, 172),   # 0 枪管
+    (18, 46),    # 1 制退器
+    (50, 110),   # 2 护木
+    (62, 131),   # 3 机匣
+    (30, 99),    # 4 顶部导轨 → 镜筒
+    (30, 69),    # 5 瞄具 → 镜座
+    (40, 62),    # 6 缓冲管
+    (62, 87),    # 7 枪托
+    (12, 37),    # 8 托底板
+    (22, 56),    # 9 握把
+    (34, 72),    # 10 弹匣
+    (12, 34),    # 11 扳机护圈
+    (8, 18),     # 12 准星 → 物镜罩
+    (10, 30),    # 13 前握把 → 目镜
+)
+
+# 部件按「枪口朝 +X、上为 +Y」的模型坐标摆放，单位约为米。
+# 每行：(x0, x1, y0, y1, z0, z1, shear)
+RIFLE_BOXES = (
+    (0.30, 0.90, -0.020, 0.020, -0.020, 0.020, 0.0),     # 枪管
+    (0.90, 1.00, -0.036, 0.036, -0.036, 0.036, 0.0),     # 制退器
+    (0.27, 0.62, -0.050, 0.054, -0.044, 0.044, 0.0),     # 护木
+    (-0.16, 0.30, -0.058, 0.060, -0.040, 0.040, 0.0),    # 机匣
+    (-0.01, 0.60, 0.060, 0.080, -0.018, 0.018, 0.0),     # 顶部导轨
+    (0.06, 0.23, 0.082, 0.132, -0.030, 0.030, 0.0),      # 瞄具
+    (-0.34, -0.16, -0.018, 0.040, -0.024, 0.024, 0.0),   # 缓冲管
+    (-0.52, -0.34, -0.034, 0.058, -0.028, 0.028, 0.0),   # 枪托
+    (-0.585, -0.52, -0.070, 0.070, -0.024, 0.024, 0.0),  # 托底板
+    (-0.148, -0.088, -0.186, -0.048, -0.024, 0.024, 0.30),  # 握把
+    (0.098, 0.178, -0.235, -0.048, -0.029, 0.029, 0.08),  # 弹匣
+    (0.004, 0.100, -0.132, -0.062, -0.011, 0.011, 0.0),  # 扳机护圈
+    (0.850, 0.882, 0.018, 0.076, -0.010, 0.010, 0.0),    # 准星
+    (0.470, 0.520, -0.088, -0.050, -0.014, 0.014, 0.0),  # 前握把
+)
+
+# 狙击枪：总长压到与步枪相当（1.66m vs 1.59m），否则变形时整枪会「突然放大」。
+# 特征靠瞄准镜的锥度撑起来：目镜 + 镜筒 + 物镜罩三段直径依次变粗，
+# 中间由一根短镜座架在机匣上，看上去才是一支镜子而不是一块砖。
+SNIPER_BOXES = (
+    (0.36, 0.88, -0.016, 0.016, -0.016, 0.016, 0.0),     # 枪管
+    (0.88, 0.97, -0.031, 0.031, -0.031, 0.031, 0.0),     # 制退器
+    (0.28, 0.70, -0.046, 0.050, -0.040, 0.040, 0.0),     # 护木
+    (-0.18, 0.32, -0.058, 0.062, -0.042, 0.042, 0.0),    # 机匣
+    (-0.14, 0.24, 0.104, 0.158, -0.026, 0.026, 0.0),     # 镜筒
+    (-0.06, 0.16, 0.062, 0.104, -0.030, 0.030, 0.0),     # 镜座
+    (-0.40, -0.18, -0.014, 0.038, -0.024, 0.024, 0.0),   # 缓冲管
+    (-0.62, -0.40, -0.042, 0.070, -0.028, 0.028, 0.0),   # 枪托
+    (-0.685, -0.62, -0.066, 0.086, -0.024, 0.024, 0.0),  # 托底板
+    (-0.150, -0.090, -0.186, -0.046, -0.024, 0.024, 0.30),  # 握把
+    (0.088, 0.168, -0.158, -0.046, -0.028, 0.028, 0.06),  # 弹匣
+    (0.000, 0.100, -0.132, -0.062, -0.011, 0.011, 0.0),  # 扳机护圈
+    (0.24, 0.36, 0.080, 0.182, -0.036, 0.036, 0.0),      # 物镜罩
+    (-0.22, -0.14, 0.084, 0.178, -0.034, 0.034, 0.0),    # 目镜
+)
+
+
+def _union_box(a, b):
+    return (min(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), max(a[3], b[3]),
+            min(a[4], b[4]), max(a[5], b[5]))
+
+
+def _build_shape(boxes, splits):
+    """按槽位生成一团点。同一个随机种子，两把枪的第 k 个点落在对应位置上。"""
+    rng = random.Random(20261214)
+    points = []
+    for index, (x0, x1, y0, y1, z0, z1, shear) in enumerate(boxes):
+        face, edge = PART_SLOTS[index]
+        # 面点压暗、棱点提亮：形状靠棱线咬出来，面只负责给一点体积。
+        # 两者亮度拉不开时，满屏暗棕散点就会糊成一团雾。
+        for x, y, z in _face_points(x0, x1, y0, y1, z0, z1, face, rng, shear):
+            points.append((x, y, z, rng.uniform(0.62, 0.82)))
+        edges = _box_edges(x0, x1, y0, y1, z0, z1)
+        for x, y, z in _edge_points(edges, splits[index], rng, shear, y0):
+            tone = rng.uniform(0.88, 1.0)
+            if rng.random() < 0.06:
+                tone = 1.35
+            points.append((x, y, z, tone))
+
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    ox = (min(xs) + max(xs)) / 2.0
+    oy = (min(ys) + max(ys)) / 2.0
+
+    # 深度也抖一点，明暗档位才不会整片一致，点阵感就是这么散的。
+    result = []
+    for x, y, z, tone in points:
+        result.append((x - ox, y - oy, z + rng.uniform(-0.005, 0.005), tone))
+    return result
+
+
+def _build_guns():
+    """生成步枪与狙击枪两套点。点数必须一致，否则变形时对不上。"""
+    splits = []
+    for rifle, sniper, (_, edge) in zip(RIFLE_BOXES, SNIPER_BOXES, PART_SLOTS):
+        # 分配按两把枪的并集算：长的那把不至于稀，短的那把也不至于挤。
+        splits.append(_edge_split(_box_edges(*_union_box(rifle, sniper)), edge))
+
+    rifle = _build_shape(RIFLE_BOXES, splits)
+    sniper = _build_shape(SNIPER_BOXES, splits)
+    assert len(rifle) == len(sniper), "两把枪点数不一致，变形会错位"
+    return rifle, sniper
+
+
+class SplashView(QWidget):
+    """启动动画页，动画结束后等待点击，点击后播放碎裂转场。"""
+
+    granted = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._t = 0.0
+        self._grant_t = 0.0
+        self._hover = False
+        self._built = False
+        self._warmed = False
+        self._points = []
+        self._deltas = []
+        self._slices = []
+        self._snap = None
+        self._backdrop = None
+        self._frame = QRectF()
+        self._outline = QPainterPath()
+
+        self._clock = QElapsedTimer()
+        self._last = 0.0
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+        # 字体与几何无关，先建好，预热文字时就不用等 resize。
+        self._title_font = self._make_font(30, 2.0, QFont.Weight.DemiBold)
+        self._caption_font = self._make_font(10, 7.0, QFont.Weight.Medium)
+        self._auth_font = self._make_font(14, 2.5, QFont.Weight.Medium)
+        self._foot_font = self._make_font(11, 0.5, QFont.Weight.Normal)
+        self._auth_metrics = QFontMetrics(self._auth_font)
+
+        # 文案只在初始化取一次：授权行要按实际字宽排版，逐字入场要按字数排相位，
+        # 每帧查一次表既没必要，也让布局代码读起来更绕。
+        self._text_title = tr("splash.title")
+        self._text_enter = tr("splash.enter")
+        self._text_offline = tr("splash.footer_offline")
+
+    def start(self):
+        # 先付掉「首次渲染文字」的一次性开销，别让它压在标题入场那一帧上。
+        self._warm_text()
+        self._t = 0.0
+        self._grant_t = 0.0
+        self._hover = False
+        self._clock.restart()
+        self._last = 0.0
+        self._timer.start(int(STEP * 1000))
+
+    def _warm_text(self):
+        """进程内第一次 drawText 要枚举字体库，实测 400ms 量级。
+
+        它会落在标题第一次出现的那一帧上，表现为动画卡住一下。
+        这里提前把所有会用到的字体各画一遍：窗口还没 show，这 400ms 不可见。
+        """
+        if self._warmed:
+            return
+        self._warmed = True
+
+        canvas = QPixmap(360, 120)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        painter.setPen(QColor(255, 255, 255))
+        for font, text in ((self._title_font, self._text_title),
+                           (self._caption_font, "A I M P R I N T"),
+                           (self._auth_font, f">>> {self._text_enter} <<<"),
+                           (self._foot_font, self._text_offline + " © 2026 Lucrisect")):
+            painter.setFont(font)
+            painter.drawText(QPointF(4, 40), text)
+        painter.end()
+
+    def resizeEvent(self, event):
+        self._built = False
+        self._ensure_built()
+        super().resizeEvent(event)
+
+    def _ensure_built(self):
+        if self._built or self.width() < 100 or self.height() < 100:
+            return
+        self._built = True
+
+        rect = QRectF(self.rect())
+        self._frame = rect.adjusted(1, 1, -1, -1)
+        outline = QPainterPath()
+        outline.addRoundedRect(self._frame, theme.RADIUS, theme.RADIUS)
+        self._outline = outline
+
+        rng = random.Random(20261214)
+        rifle, sniper = _build_guns()
+
+        # 每个点记下「从哪来、到哪去、什么时候到」，全部在模型空间里插值，
+        # 这样拼装过程中整团点云跟着一起转，不会各转各的。
+        # 狙击枪的目标点只存相对步枪的偏移，变形时才用得上。
+        points = []
+        deltas = []
+        for (x, y, z, tone), (mx, my, mz, _tone) in zip(rifle, sniper):
+            radius = rng.uniform(1.4, 3.2)
+            theta = rng.uniform(0.0, math.tau)
+            phi = math.acos(rng.uniform(-1.0, 1.0))
+            start = (math.sin(phi) * math.cos(theta) * radius * 1.25,
+                     math.sin(phi) * math.sin(theta) * radius * 0.72,
+                     math.cos(phi) * radius)
+            delay = rng.uniform(0.04, 0.52) + math.dist(start, (x, y, z)) * 0.05
+            # 末三个是变形尾迹的起点。不变形时它等于落点，尾迹长度为零，不画。
+            points.append((start[0], start[1], start[2], x, y, z,
+                           delay, rng.uniform(0.48, 0.78), tone, x, y, z))
+            deltas.append((mx - x, my - y, mz - z))
+        self._points = points
+        self._deltas = deltas
+
+        self._backdrop = self._build_backdrop()
+
+    def _build_backdrop(self):
+        """底色、网格、辉光都是静止的，每帧重画纯属白烧。预先烤成一张图。"""
+        dpr = self.devicePixelRatioF()
+        canvas = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
+        canvas.setDevicePixelRatio(dpr)
+        canvas.fill(QColor(theme.BG))
+
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0, 0, self.width(), self.height())
+        self._paint_grid(painter, rect)
+        self._paint_glow(painter, rect)
+        painter.end()
+        return canvas
+
+    @staticmethod
+    def _make_font(size, spacing, weight):
+        font = QFont()
+        font.setFamilies([theme.FONT_UI, "Microsoft YaHei", "Segoe UI"])
+        font.setPixelSize(size)
+        font.setWeight(weight)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, spacing)
+        return font
+
+    def _tick(self):
+        # 按真实时间推进：掉帧时动画该跳就跳，不把整段开场拖长。
+        now = self._clock.elapsed() / 1000.0
+        delta = min(max(now - self._last, 0.0), 0.1)
+        self._last = now
+
+        if self._grant_t > 0.0:
+            self._grant_t += delta
+            if self._grant_t >= GRANT_DUR:
+                self._grant_t = GRANT_DUR
+                self._timer.stop()
+                self.update()
+                self.granted.emit()
+                return
+        else:
+            self._t += delta
+        self.update()
+
+    def paintEvent(self, event):
+        self._ensure_built()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(self.rect())
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, theme.RADIUS, theme.RADIUS)
+        painter.setClipPath(clip)
+
+        painter.fillRect(rect, QColor(theme.BG))
+        if self._backdrop is not None:
+            painter.drawPixmap(0, 0, self._backdrop)
+        else:
+            self._paint_grid(painter, rect)
+            self._paint_glow(painter, rect)
+
+        if self._grant_t > 0.0:
+            self._paint_grant(painter, rect)
+            return
+
+        self._paint_particles(painter, rect)
+        self._paint_scanline(painter, rect)
+
+        frame_k = _clamp((self._t - FRAME_IN[0]) / (FRAME_IN[1] - FRAME_IN[0]))
+        if frame_k > 0:
+            self._paint_frame(painter, frame_k)
+
+        title_k = _clamp((self._t - TITLE_IN[0]) / (TITLE_IN[1] - TITLE_IN[0]))
+        if title_k > 0:
+            self._paint_titles(painter, rect, title_k)
+
+        auth_k = _clamp((self._t - AUTH_IN[0]) / (AUTH_IN[1] - AUTH_IN[0]))
+        if auth_k > 0:
+            self._paint_auth(painter, rect, auth_k)
+            self._paint_footer(painter, rect, auth_k)
+
+    def _paint_grid(self, painter, rect):
+        painter.setPen(QPen(QColor(255, 255, 255, 5), 1))
+        step = 48
+        x = rect.left() + step
+        while x < rect.right():
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            x += step
+        y = rect.top() + step
+        while y < rect.bottom():
+            painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
+            y += step
+
+    def _paint_glow(self, painter, rect):
+        center = QPointF(rect.center().x(), rect.center().y() - GUN_LIFT)
+        gradient = QRadialGradient(center, 430)
+        gradient.setColorAt(0.0, QColor(198, 112, 58, 26))
+        gradient.setColorAt(0.55, QColor(198, 112, 58, 8))
+        gradient.setColorAt(1.0, QColor(198, 112, 58, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(gradient)
+        painter.drawRect(rect)
+
+    def _paint_particles(self, painter, rect):
+        if not self._points:
+            return
+
+        cx = rect.center().x()
+        cy = rect.center().y() - GUN_LIFT
+        t = self._t
+
+        # 变形中才需要重建目标点列表；不变形的帧照旧直接吃 _points，不多付一次开销。
+        # 末三个是尾迹起点：回看 MORPH_TAIL 秒，取同一颗粒子当时的位置。
+        # 只回退位置、不回退姿态——转体本身整枪都在动，再给每个点拖一条尾，
+        # 一千多个点会把画面糊成一片，而且那段帧率会掉到 50 出头。
+        mix, turn = _shape_mix(t)
+        if mix > 0.0:
+            prev = _shape_mix(t - MORPH_TAIL)[0]
+            morphing = abs(mix - prev) > 0.012
+            points = [(sx, sy, sz,
+                       ax + dx * mix, ay + dy * mix, az + dz * mix,
+                       delay, dur, tone,
+                       ax + dx * prev, ay + dy * prev, az + dz * prev)
+                      for (sx, sy, sz, ax, ay, az, delay, dur, tone, _a, _b, _c),
+                          (dx, dy, dz)
+                      in zip(self._points, self._deltas)]
+        else:
+            morphing = False
+            points = self._points
+
+        # 拼装完成后改为小幅摆动，不做整圈自转——转到正侧就只剩一条线了。
+        # settle 必须用两端导数为零的曲线：线性斜坡在 2.25s 处速度突降到 0，
+        # 那一下就是「转一半停住」的来源。
+        settle = _smooth(_clamp((t - 0.55) / 2.0))
+        yaw = -1.02 + 0.70 * settle + 0.132 * math.sin(t * 0.54) + MORPH_TURN * turn
+        pitch = 0.22 - 0.06 * settle + 0.034 * math.sin(t * 0.35 + 1.1)
+        ca, sa = math.cos(yaw), math.sin(yaw)
+        cb, sb = math.cos(pitch), math.sin(pitch)
+
+        fade = _clamp(t / 0.28)
+        left, top = rect.left() - 24.0, rect.top() - 24.0
+        right, bottom = rect.right() + 24.0, rect.bottom() + 24.0
+        dots = {}
+        trails = {}
+
+        for index, (sx, sy, sz, tx, ty, tz, delay, dur, tone, gx, gy, gz) in enumerate(points):
+            k = (t - delay) / dur
+            if k <= 0.0:
+                x, y, z = sx, sy, sz
+                level_k = 0.40
+                flying = 0.0
+            else:
+                if k > 1.0:
+                    k = 1.0
+                eased = _ease_out(k)
+                x = sx + (tx - sx) * eased
+                y = sy + (ty - sy) * eased
+                z = sz + (tz - sz) * eased
+                level_k = 0.40 + 0.60 * eased
+                flying = k
+
+            x1 = x * ca - z * sa
+            z1 = x * sa + z * ca
+            y2 = y * cb - z1 * sb
+            z2 = y * sb + z1 * cb
+
+            scale = FOCAL / (DIST + z2)
+            px = cx + x1 * scale * BASE
+            py = cy - y2 * scale * BASE
+
+            depth = _clamp(0.5 + z2 * 0.9)
+            bucket = int(depth * (len(BUCKET_COLORS) - 1) + 0.5)
+            level = int(_clamp(level_k * tone * fade) * 7.0 + 0.5)
+            key = (bucket, level, 1 if tone > 1.0 else 0)
+
+            # 还在飞的粒子拉一条极短的尾迹。拖得太长会连成一片乱线，
+            # 看上去像信号干扰，反而不像粒子在收拢。
+            streaking = 0.04 < flying < 0.94
+            if streaking:
+                back = _ease_out(flying - 0.008)
+                bx = sx + (tx - sx) * back
+                by = sy + (ty - sy) * back
+                bz = sz + (tz - sz) * back
+                bx1 = bx * ca - bz * sa
+                bz1 = bx * sa + bz * ca
+                by2 = by * cb - bz1 * sb
+                bz2 = by * sb + bz1 * cb
+                bscale = FOCAL / (DIST + bz2)
+                seg = trails.get(key)
+                if seg is None:
+                    seg = QPolygonF()
+                    trails[key] = seg
+                qx = cx + bx1 * bscale * BASE
+                qy = cy - by2 * bscale * BASE
+                # 整段都在视口外的直接丢，早期大量粒子还在画面外，描边是白花的。
+                if not (max(px, qx) < left or min(px, qx) > right
+                        or max(py, qy) < top or min(py, qy) > bottom):
+                    seg.append(QPointF(qx, qy))
+                    seg.append(QPointF(px, py))
+            else:
+                # 飞行中的头部由尾迹的圆头代替，不再单独描点，省一半描点开销。
+                if left < px < right and top < py < bottom:
+                    poly = dots.get(key)
+                    if poly is None:
+                        poly = QPolygonF()
+                        dots[key] = poly
+                    poly.append(QPointF(px, py))
+
+                # 变形尾迹：从上一刻的位置连到当前位置，长度就是这一小段时间里的位移。
+                # 隔一个点画一条——相邻点本来只差几个像素，尾迹会互相盖住，
+                # 抽掉一半既省下近一半的投影开销，看着反而更清爽。
+                if morphing and not index & 1:
+                    gx1 = gx * ca - gz * sa
+                    gz1 = gx * sa + gz * ca
+                    gy2 = gy * cb - gz1 * sb
+                    gz2 = gy * sb + gz1 * cb
+                    gscale = FOCAL / (DIST + gz2)
+                    hx = cx + gx1 * gscale * BASE
+                    hy = cy - gy2 * gscale * BASE
+                    # 位移不足 6px 的点不画：枪管、机匣这些几乎不动的部件
+                    # 上千条短线叠在一起，看着像一片毛刷，而不是粒子在流动。
+                    if (hx - px) ** 2 + (hy - py) ** 2 > 36.0:
+                        if not (max(px, hx) < left or min(px, hx) > right
+                                or max(py, hy) < top or min(py, hy) > bottom):
+                            seg = trails.get(key + (1,))
+                            if seg is None:
+                                seg = QPolygonF()
+                                trails[key + (1,)] = seg
+                            seg.append(QPointF(hx, hy))
+                            seg.append(QPointF(px, py))
+
+        # 变形尾迹的 key 多一位，用来跟拼装尾迹分开：它得画得更细更淡。
+        # 一千多个点同时在动，尾迹一旦给足分量，整把枪就糊成一片笔触了。
+        for key, seg in sorted(trails.items(), key=lambda item: item[0]):
+            bucket, level, hot = key[0], key[1], key[2]
+            morph = len(key) > 3
+            if level <= 0 or len(seg) < 2:
+                continue
+            ratio = level / 7.0
+            if hot:
+                r, g, b = HOT
+                alpha = int((140 if morph else 200) * ratio)
+            else:
+                r, g, b, base_alpha = BUCKET_COLORS[bucket]
+                alpha = int(base_alpha * ratio * (0.50 if morph else 0.95))
+            pen = QPen(QColor(r, g, b, alpha), BUCKET_WIDTHS[bucket] * (0.45 if morph else 0.95))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.drawLines(seg)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # 按 (亮度档, 深度档) 归并后批量描点：一千多个点若逐个 drawEllipse 会拖慢帧率。
+        for (bucket, level, hot), poly in sorted(dots.items(), key=lambda item: item[0]):
+            if level <= 0:
+                continue
+            ratio = level / 7.0
+            if hot:
+                r, g, b = HOT
+                alpha = int(255 * ratio)
+            else:
+                r, g, b, base_alpha = BUCKET_COLORS[bucket]
+                alpha = int(base_alpha * ratio)
+            if alpha <= 2:
+                continue
+            width = BUCKET_WIDTHS[bucket] * (0.72 + 0.4 * ratio)
+
+            # 近处的点补一圈极淡的虚光，粒子才不是硬邦邦的圆点。
+            # 拼装期间不画，那两秒里尾迹已经够密，虚光只是白烧帧。
+            if bucket >= 4 and t > 2.15:
+                pen = QPen(QColor(r, g, b, int(alpha * 0.10)), width * 2.2)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.drawPoints(poly)
+
+            pen = QPen(QColor(r, g, b, alpha), width)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawPoints(poly)
+
+            # 最亮的那批点再压一颗硬芯。只有柔边的话，密集处会看着发虚，
+            # 加一层接近实色的细点，边缘就咬住了。
+            if bucket >= 4 and t > 2.15 and ratio > 0.55:
+                core = QPen(QColor(252, 240, 228, int(alpha * 0.82)), max(0.9, width * 0.42))
+                core.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(core)
+                painter.drawPoints(poly)
+
+    def _paint_scanline(self, painter, rect):
+        if self._t < SCAN_START:
+            return
+        cx = rect.center().x()
+        cy = rect.center().y() - GUN_LIFT
+        phase = ((self._t - SCAN_START) % SCAN_PERIOD) / SCAN_PERIOD
+        x = cx - 268 + phase * 536
+        half = 104.0
+        strength = math.sin(phase * math.pi) ** 0.9
+
+        halo = QLinearGradient(x, cy - half, x, cy + half)
+        halo.setColorAt(0.0, QColor(233, 172, 116, 0))
+        halo.setColorAt(0.5, QColor(233, 172, 116, int(14 * strength)))
+        halo.setColorAt(1.0, QColor(233, 172, 116, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(halo)
+        painter.drawRect(QRectF(x - 9, cy - half, 18, half * 2))
+
+        # 束状主体用填充而非渐变画笔描线，后者在 Qt 里是笔开销大的路径。
+        beam = QLinearGradient(x, cy - half, x, cy + half)
+        beam.setColorAt(0.0, QColor(240, 200, 160, 0))
+        beam.setColorAt(0.3, QColor(240, 200, 160, int(54 * strength)))
+        beam.setColorAt(0.5, QColor(252, 232, 208, int(104 * strength)))
+        beam.setColorAt(0.7, QColor(240, 200, 160, int(54 * strength)))
+        beam.setColorAt(1.0, QColor(240, 200, 160, 0))
+        painter.setBrush(beam)
+        painter.drawRect(QRectF(x - 0.55, cy - half, 1.1, half * 2))
+
+    def _paint_frame(self, painter, progress):
+        eased = _ease_out(progress)
+        alpha = int(46 * eased)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawRoundedRect(self._frame.adjusted(0.5, 0.5, -0.5, -0.5), theme.RADIUS, theme.RADIUS)
+        if alpha > 0:
+            painter.setPen(QPen(QColor(233, 172, 116, alpha), 1))
+            painter.drawRoundedRect(self._frame.adjusted(0.5, 0.5, -0.5, -0.5), theme.RADIUS, theme.RADIUS)
+
+        self._paint_corners(painter, eased)
+
+        if self._t > AUTH_IN[1]:
+            self._paint_scan(painter)
+
+    def _paint_corners(self, painter, progress):
+        box = self._frame.adjusted(20, 20, -20, -20)
+        length = 24 * (0.6 + 0.4 * progress)
+        alpha = int(150 * progress)
+        pen = QPen(QColor(230, 164, 105, alpha), 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        corners = ((box.left(), box.top(), 1, 1), (box.right(), box.top(), -1, 1),
+                   (box.left(), box.bottom(), 1, -1), (box.right(), box.bottom(), -1, -1))
+        for x, y, dx, dy in corners:
+            painter.drawLine(QPointF(x, y), QPointF(x + dx * length, y))
+            painter.drawLine(QPointF(x, y), QPointF(x, y + dy * length))
+
+    def _paint_scan(self, painter):
+        head = (self._t * 0.16) % 1.0
+        points = [self._outline.pointAtPercent((head - i * 0.0045) % 1.0) for i in range(16)]
+        for i in range(len(points) - 1):
+            alpha = int(190 * (1.0 - i / 16.0) ** 1.4)
+            pen = QPen(QColor(230, 164, 105, alpha), 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(points[i], points[i + 1])
+
+    def _paint_titles(self, painter, rect, progress):
+        center = rect.center()
+
+        painter.setFont(self._caption_font)
+        painter.setPen(QColor(111, 118, 129, int(255 * _clamp(progress * 1.4))))
+        painter.drawText(QRectF(rect.left(), center.y() - 214, rect.width(), 20),
+                         Qt.AlignmentFlag.AlignCenter, "A I M P R I N T")
+
+        text = self._text_title
+        font = self._title_font
+        painter.setFont(font)
+        metrics = QFontMetrics(font)
+        spacing = font.letterSpacing()
+        total = sum(metrics.horizontalAdvance(ch) for ch in text) + spacing * (len(text) - 1)
+        x = center.x() - total / 2.0
+        baseline = center.y() + 120 + (metrics.ascent() - metrics.descent()) / 2.0
+
+        # 相位按字数摊开，不按固定步长：中英文串长差一倍多，固定 0.06 会让
+        # 英文标题最后一个字在 progress 到 1 时还没浮上来。
+        spread = 0.40
+        step = spread / max(1, len(text) - 1)
+        for index, ch in enumerate(text):
+            local = _clamp((progress - index * step) / (1.0 - spread))
+            if local > 0:
+                alpha = int(255 * local)
+                painter.setPen(QColor(232, 228, 220, alpha))
+                painter.drawText(QPointF(x, baseline + (1.0 - local) * 8), ch)
+            x += metrics.horizontalAdvance(ch) + spacing
+
+        rule = _clamp((progress - 0.55) / 0.45)
+        if rule > 0:
+            width = 46 * rule
+            y = baseline + 30
+            painter.setPen(QPen(QColor(198, 112, 58, int(170 * rule)), 1.2))
+            painter.drawLine(QPointF(center.x() - width / 2, y), QPointF(center.x() + width / 2, y))
+
+    def _arrow_width(self, count):
+        metrics = self._auth_metrics
+        spacing = self._auth_font.letterSpacing()
+        return metrics.horizontalAdvance(">") * count + spacing * (count - 1)
+
+    def _auth_rect(self, rect):
+        metrics = self._auth_metrics
+        side = self._arrow_width(3)
+        mid = metrics.horizontalAdvance(self._text_enter)
+        total = side * 2 + mid + 56
+        center = rect.center()
+        return QRectF(center.x() - total / 2.0, center.y() + 178, total, 34)
+
+    def _paint_arrow_run(self, painter, x, baseline, text, alpha, outer_at_start):
+        """逐字符画箭头，每个字符的相位依次落后，光块就从外侧流向文字。"""
+        metrics = self._auth_metrics
+        spacing = self._auth_font.letterSpacing()
+        count = len(text)
+        # 下限不能太低，三个箭头相位错开时会在低谷叠成整行消失。
+        floor = 0.62 if self._hover else 0.46
+        span = 1.0 - floor
+        for index, ch in enumerate(text):
+            order = index if outer_at_start else count - 1 - index
+            phase = (self._t / ARROW_FLOW - order * ARROW_LAG) % 1.0
+            glow = (0.5 + 0.5 * math.cos(phase * math.tau)) ** 1.8
+            lit = floor + span * glow
+            base = (238, 176, 116) if self._hover else (212, 128, 70)
+            painter.setPen(QColor(base[0], base[1], base[2], int(alpha * lit)))
+            painter.drawText(QPointF(x, baseline), ch)
+            x += metrics.horizontalAdvance(ch) + spacing
+
+    def _paint_pulse(self, painter, left_x, right_x, side_w, baseline, alpha):
+        """每隔一会儿，两侧各有一颗光点从箭头外沿滑向文字，收完静一拍再来。"""
+        phase = (self._t / PULSE_PERIOD) % 1.0
+        if phase > 0.44:
+            return
+        k = _ease_out(phase / 0.44)
+        strength = math.sin(phase / 0.44 * math.pi) ** 2.4
+        if strength <= 0.02:
+            return
+
+        metrics = self._auth_metrics
+        y = baseline - metrics.ascent() * 0.36
+        gain = strength * alpha / 255.0
+        # 光点只飞到箭头与文字之间的空隙里，压在字上会像一块污渍。
+        for origin, target in ((left_x - 7.0, left_x + side_w + 3.0),
+                               (right_x + side_w + 7.0, right_x - 3.0)):
+            x = origin + (target - origin) * k
+            # 横向拖一条尾巴，看起来才是飞过去的，而不是原地亮一个点。
+            way = 1.0 if target > origin else -1.0
+            tail = 13.0
+            bar = QLinearGradient(QPointF(x - way * tail, y), QPointF(x, y))
+            bar.setColorAt(0.0, QColor(233, 172, 116, 0))
+            bar.setColorAt(0.55, QColor(238, 180, 126, int(84 * gain)))
+            bar.setColorAt(1.0, QColor(255, 246, 232, int(210 * gain)))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bar)
+            painter.drawRect(QRectF(min(x, x - way * tail), y - 1.1, tail, 2.2))
+
+            head = QRadialGradient(QPointF(x, y), 4.2)
+            head.setColorAt(0.0, QColor(255, 250, 240, int(225 * gain)))
+            head.setColorAt(0.5, QColor(244, 196, 148, int(90 * gain)))
+            head.setColorAt(1.0, QColor(233, 172, 116, 0))
+            painter.setBrush(head)
+            painter.drawEllipse(QPointF(x, y), 4.2, 4.2)
+
+    def _paint_auth(self, painter, rect, progress):
+        box = self._auth_rect(rect)
+        breathe = 0.78 + 0.22 * math.sin(self._t * 2.4)
+        alpha = int(255 * progress * breathe)
+        if self._hover:
+            alpha = 255
+
+        painter.setFont(self._auth_font)
+        metrics = self._auth_metrics
+        baseline = box.center().y() + metrics.ascent() / 2.0 - 3
+
+        shift = 5.0 if self._hover else 0.0
+        mid = self._text_enter
+        mid_w = metrics.horizontalAdvance(mid)
+        side_w = self._arrow_width(3)
+        gap = 13.0
+        start = box.center().x() - (side_w * 2 + mid_w + gap * 2) / 2.0
+
+        left_x = start - shift
+        right_x = start + side_w + gap + mid_w + gap + shift
+
+        self._paint_arrow_run(painter, left_x, baseline, ">>>", alpha, True)
+        self._paint_arrow_run(painter, right_x, baseline, "<<<", alpha, False)
+
+        label = QColor(230, 164, 105, alpha) if self._hover else QColor(216, 212, 205, alpha)
+        painter.setPen(label)
+        painter.drawText(QPointF(start + side_w + gap, baseline), mid)
+
+        self._paint_pulse(painter, left_x, right_x, side_w, baseline, alpha)
+
+        if self._hover:
+            painter.setPen(QPen(QColor(198, 112, 58, 60), 1))
+            painter.drawLine(QPointF(box.left() + 8, box.bottom() + 2),
+                             QPointF(box.right() - 8, box.bottom() + 2))
+
+    def _paint_footer(self, painter, rect, progress):
+        alpha = int(150 * progress)
+        painter.setFont(self._foot_font)
+        painter.setPen(QColor(111, 118, 129, alpha))
+        painter.drawText(QPointF(self._frame.left() + 34, self._frame.bottom() - 26),
+                         self._text_offline)
+        # 版权居中，与左右两条脚注同一行。用 QRectF 居中而不是算宽度，
+        # 换字号或换字体时不用重新对基线。
+        painter.drawText(QRectF(self._frame.left(), self._frame.bottom() - 40,
+                                self._frame.width(), 20),
+                         Qt.AlignmentFlag.AlignCenter, "© 2026 Lucrisect")
+        version = config.APP_VERSION_PREFIX + config.APP_VERSION
+        painter.drawText(QRectF(self._frame.right() - 160, self._frame.bottom() - 40, 126, 20),
+                         Qt.AlignmentFlag.AlignRight, version)
+
+    def _begin_grant(self):
+        self._snap = self.grab()
+        dpr = self._snap.devicePixelRatio() or 1.0
+        width, height = self.width(), self.height()
+        cols, rows = 20, 13
+        cell_w, cell_h = width / cols, height / rows
+        cx, cy = width / 2.0, height / 2.0
+        rng = random.Random(7)
+
+        slices = []
+        for row in range(rows):
+            for col in range(cols):
+                left, top = col * cell_w, row * cell_h
+                px, py = left + cell_w / 2.0, top + cell_h / 2.0
+                source = QRectF(left * dpr, top * dpr, cell_w * dpr, cell_h * dpr)
+                angle = math.atan2(py - cy, px - cx) + rng.uniform(-0.34, 0.34)
+                speed = rng.uniform(200, 880)
+                slices.append((source, px, py,
+                               math.cos(angle) * speed, math.sin(angle) * speed,
+                               rng.uniform(-42, 42), rng.uniform(0.0, 0.14)))
+        self._slices = slices
+        self._grant_t = 0.001  # 置为非零，标记转场已开始
+
+    def _paint_grant(self, painter, rect):
+        progress = _clamp(self._grant_t / GRANT_DUR)
+        painter.fillRect(rect, QColor(theme.BG))
+
+        center = rect.center()
+        wave = _clamp(progress / 0.42)
+        if wave < 1.0:
+            radius = 60 + wave * 720
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(233, 172, 116, int(150 * (1 - wave))), 2.0))
+            painter.drawEllipse(center, radius, radius)
+
+        if self._snap is not None:
+            dpr = self._snap.devicePixelRatio() or 1.0
+            for source, px, py, vx, vy, spin, delay in self._slices:
+                local = _clamp((progress - delay) / max(0.01, 1.0 - delay))
+                eased = local ** 2.0
+                x = px + vx * eased * GRANT_DUR
+                y = py + vy * eased * GRANT_DUR
+                scale = 1.0 - 0.10 * eased
+                w, h = source.width() / dpr * scale, source.height() / dpr * scale
+                painter.setOpacity((1.0 - local) ** 1.25)
+                painter.save()
+                painter.translate(x, y)
+                painter.rotate(spin * eased)
+                target = QRectF(-w / 2.0, -h / 2.0, w, h)
+                painter.drawPixmap(target, self._snap, source)
+                if local < 0.22:
+                    painter.fillRect(target, QColor(233, 172, 116, int(30 * (1 - local / 0.22))))
+                if local < 0.34:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor(233, 172, 116, int(64 * (1 - local / 0.34))), 1))
+                    painter.drawRect(target)
+                painter.restore()
+        painter.setOpacity(1.0)
+
+        flash = max(0.0, 1.0 - progress / 0.10)
+        if flash > 0:
+            gradient = QRadialGradient(center, 520)
+            gradient.setColorAt(0.0, QColor(245, 232, 218, int(120 * flash)))
+            gradient.setColorAt(0.6, QColor(233, 172, 116, int(46 * flash)))
+            gradient.setColorAt(1.0, QColor(233, 172, 116, 0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(gradient)
+            painter.drawRect(rect)
+
+    def mouseMoveEvent(self, event):
+        hover = self._auth_rect(QRectF(self.rect())).adjusted(-18, -10, 18, 10).contains(event.position())
+        if hover != self._hover:
+            self._hover = hover
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hover else Qt.CursorShape.ArrowCursor)
+            self.update()
+        if hover:
+            event.accept()
+        else:
+            event.ignore()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._hover and self._grant_t <= 0.0:
+            self._begin_grant()
+            event.accept()
+            return
+        event.ignore()
