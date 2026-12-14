@@ -60,6 +60,13 @@ class MainView(QWidget):
         self._paint_header(painter, rect)
         self._paint_body(painter, rect)
 
+        # 边缘细描线：最后绘制以免被导航栏盖住，撤销上浮使其贴合窗口圆角
+        painter.translate(0, -(1.0 - progress) * 10.0)
+        painter.setPen(QPen(QColor(theme.EDGE_HI), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5),
+                                theme.RADIUS, theme.RADIUS)
+
         painter.setOpacity(1.0)
 
     def _paint_rail(self, painter, rect):

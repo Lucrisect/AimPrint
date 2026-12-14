@@ -50,7 +50,13 @@ PULSE_PERIOD = 1.7
 MORPH_START = 2.6
 MORPH_CYCLE = 10.0
 MORPH_TURN = 0.40
-MORPH_TAIL = 0.10
+MORPH_TAIL = 0.055
+# 变形按枪身位置错峰：枪口先变、枪托后变。整团同时插值时，瞄准镜那几个
+# 槽位的点会叠成一团；拉开先后，同一时刻动的只是局部。
+MORPH_LAG = 0.16
+
+# 待机页两侧的标尺：撑住枪周围的空白，与标题一起淡入。
+SCALE_INSET = 62.0
 
 
 def _clamp(value, low=0.0, high=1.0):
@@ -75,8 +81,8 @@ def _shape_mix(t):
     if t < MORPH_START:
         return 0.0, 0.0
     phase = ((t - MORPH_START) % MORPH_CYCLE) / MORPH_CYCLE
-    mix = _smooth(_clamp((phase - 0.32) / 0.12)) * (1.0 - _smooth(_clamp((phase - 0.70) / 0.12)))
-    turn = _smooth(_clamp((phase - 0.22) / 0.20)) * (1.0 - _smooth(_clamp((phase - 0.80) / 0.20)))
+    mix = _smooth(_clamp((phase - 0.34) / 0.12)) * (1.0 - _smooth(_clamp((phase - 0.70) / 0.12)))
+    turn = _smooth(_clamp((phase - 0.18) / 0.16)) * (1.0 - _smooth(_clamp((phase - 0.78) / 0.16)))
     return mix, turn
 
 
@@ -453,6 +459,7 @@ class SplashView(QWidget):
 
         title_k = _clamp((self._t - TITLE_IN[0]) / (TITLE_IN[1] - TITLE_IN[0]))
         if title_k > 0:
+            self._paint_scales(painter, rect, title_k)
             self._paint_titles(painter, rect, title_k)
 
         auth_k = _clamp((self._t - AUTH_IN[0]) / (AUTH_IN[1] - AUTH_IN[0]))
@@ -482,6 +489,44 @@ class SplashView(QWidget):
         painter.setBrush(gradient)
         painter.drawRect(rect)
 
+    def _paint_scales(self, painter, rect, progress):
+        """两侧标尺、顶部引线与游标，跟标题一起淡入。
+
+        去掉椭圆环后，这几条线是唯一的装饰；出现时机与文字对齐，
+        开场拼装那两秒画面保持干净。
+        """
+        fade = _smooth(progress)
+        if fade <= 0.0:
+            return
+        cx, cy = rect.center().x(), rect.center().y() - GUN_LIFT
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        top, bottom = cy - 196.0, cy + 196.0
+        for x, direction in ((rect.left() + SCALE_INSET, 1.0),
+                             (rect.right() - SCALE_INSET, -1.0)):
+            painter.setPen(QPen(QColor(198, 112, 58, int(44 * fade)), 1.0))
+            painter.drawLine(QPointF(x, top), QPointF(x, bottom))
+            for i in range(13):
+                y = top + i * (bottom - top) / 12.0
+                major = i % 3 == 0
+                painter.setPen(QPen(QColor(230, 164, 105, int((104 if major else 44) * fade)), 1.0))
+                painter.drawLine(QPointF(x, y),
+                                 QPointF(x + direction * (13.0 if major else 6.0), y))
+
+        # 顶部引线从两侧标尺收到标题两侧，把上半屏也连起来。
+        y = rect.center().y() - 214 + 22
+        painter.setPen(QPen(QColor(198, 112, 58, int(42 * fade)), 1.0))
+        painter.drawLine(QPointF(rect.left() + SCALE_INSET, y), QPointF(cx - 176, y))
+        painter.drawLine(QPointF(cx + 176, y), QPointF(rect.right() - SCALE_INSET, y))
+
+        # 两侧游标反向走，标尺就不是一根死线。
+        phase = 0.5 + 0.5 * math.sin(self._t * 0.85)
+        painter.setPen(QPen(QColor(246, 196, 148, int(158 * fade)), 2.0))
+        for x, direction, p in ((rect.left() + SCALE_INSET, 1.0, phase),
+                                (rect.right() - SCALE_INSET, -1.0, 1.0 - phase)):
+            mark = top + p * (bottom - top)
+            painter.drawLine(QPointF(x - 4, mark), QPointF(x + direction * 17, mark))
+
     def _paint_particles(self, painter, rect):
         if not self._points:
             return
@@ -498,13 +543,18 @@ class SplashView(QWidget):
         if mix > 0.0:
             prev = _shape_mix(t - MORPH_TAIL)[0]
             morphing = abs(mix - prev) > 0.012
-            points = [(sx, sy, sz,
-                       ax + dx * mix, ay + dy * mix, az + dz * mix,
-                       delay, dur, tone,
-                       ax + dx * prev, ay + dy * prev, az + dz * prev)
-                      for (sx, sy, sz, ax, ay, az, delay, dur, tone, _a, _b, _c),
-                          (dx, dy, dz)
-                      in zip(self._points, self._deltas)]
+            span = 1.0 - MORPH_LAG
+            points = []
+            for (sx, sy, sz, ax, ay, az, delay, dur, tone, _a, _b, _c), (dx, dy, dz) \
+                    in zip(self._points, self._deltas):
+                # 枪口先变、枪托后变，同一时刻动的只是枪身一段。
+                lag = MORPH_LAG * _clamp((0.9 - ax) / 1.7)
+                m = _smooth(_clamp((mix - lag) / span))
+                p = _smooth(_clamp((prev - lag) / span))
+                points.append((sx, sy, sz,
+                               ax + dx * m, ay + dy * m, az + dz * m,
+                               delay, dur, tone,
+                               ax + dx * p, ay + dy * p, az + dz * p))
         else:
             morphing = False
             points = self._points
@@ -598,16 +648,19 @@ class SplashView(QWidget):
                     gscale = FOCAL / (DIST + gz2)
                     hx = cx + gx1 * gscale * BASE
                     hy = cy - gy2 * gscale * BASE
-                    # 位移不足 6px 的点不画：枪管、机匣这些几乎不动的部件
-                    # 上千条短线叠在一起，看着像一片毛刷，而不是粒子在流动。
-                    if (hx - px) ** 2 + (hy - py) ** 2 > 36.0:
+                    # 位移不足 5px 的不画：枪管、机匣几乎不动，叠起来像毛刷。
+                    # 超过 22px 的也不画：那是点重新配对造成的跳变，不是运动轨迹。
+                    dx2 = (hx - px) ** 2 + (hy - py) ** 2
+                    if 25.0 < dx2 < 484.0:
                         if not (max(px, hx) < left or min(px, hx) > right
                                 or max(py, hy) < top or min(py, hy) > bottom):
                             seg = trails.get(key + (1,))
                             if seg is None:
                                 seg = QPolygonF()
                                 trails[key + (1,)] = seg
-                            seg.append(QPointF(hx, hy))
+                            # 压到实际位移的 55%，只留一个方向提示。
+                            seg.append(QPointF(px + (hx - px) * 0.55,
+                                               py + (hy - py) * 0.55))
                             seg.append(QPointF(px, py))
 
         # 变形尾迹的 key 多一位，用来跟拼装尾迹分开：它得画得更细更淡。
