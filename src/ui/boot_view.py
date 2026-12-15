@@ -143,6 +143,7 @@ class BootView(QWidget):
 
         self._cam_yaw = CAM_YAW_SET
         self._cam_pitch = CAM_PITCH_SET
+        self._model = None
 
         self._yaw = 0.0
         self._pitch = 0.0
@@ -288,7 +289,7 @@ class BootView(QWidget):
         先把点绕 Y 轴 yaw、绕 X 轴 pitch 转到相机空间，再按 focal / depth 透视缩放，
         以盘心为锚落到屏幕上。枪、浮板、圆盘都走这一条，倾角与透视必然一致。
         """
-        x, y, z = point
+        x, y, z = self._apply_model(point)
         ca, sa = math.cos(self._cam_yaw), math.sin(self._cam_yaw)
         cb, sb = math.cos(self._cam_pitch), math.sin(self._cam_pitch)
         x1 = x * ca + z * sa
@@ -299,6 +300,38 @@ class BootView(QWidget):
         k = CAM_FOCAL / depth
         center = self._disc_center()
         return center.x() + x1 * k, center.y() - y2 * k, depth
+
+    def _apply_model(self, point):
+        """元素的自身旋转：绕自己的支点转 yaw（Y 轴）与 pitch（X 轴）。
+
+        这一步发生在世界投影之前，所以圆盘、浮板、枪各自绕自己转，
+        不会互相带动；`self._model` 为空时等于不旋转。
+        """
+        if self._model is None:
+            return point
+        pivot_x, pivot_y, yaw, pitch = self._model
+        x, y, z = point[0] - pivot_x, point[1] - pivot_y, point[2]
+        ca, sa = math.cos(yaw), math.sin(yaw)
+        x, z = x * ca + z * sa, z * ca - x * sa
+        cb, sb = math.cos(pitch), math.sin(pitch)
+        y, z = y * cb - z * sb, z * cb + y * sb
+        return (x + pivot_x, y + pivot_y, z)
+
+    def _disc_spin(self, rect, t):
+        """圆盘自身的摆动：往右转可以多给一点，往左只留很小幅度。
+
+        正 yaw 把盘面转向左前方，幅度一大盘面就被压得很扁、侧壁全挡住；
+        负 yaw 是转向右前方，盘缘和侧壁都露得出来。所以正向钳到 0.14 rad。
+        """
+        center = self._disc_center()
+        # 五秒内走完一个来回：多数时间朝右，朝左只到 0.12 rad 就被钳住
+        yaw = min(0.32 * math.sin(t * 1.05 - 0.6), 0.12)
+        yaw += _clamp(self._yaw * 0.35, -0.45, 0.45)
+        pitch = 0.07 * math.sin(t * 0.50) + _clamp(self._pitch * 0.35, -0.30, 0.30)
+        return (rect.center().x() - center.x(),
+                center.y() - rect.center().y(),
+                yaw,
+                pitch)
 
     @staticmethod
     def _depth_shade(depth):
@@ -469,6 +502,7 @@ class BootView(QWidget):
         painter.setClipPath(clip)
 
         t = self._t
+        self._model = None
         self._paint_background(painter, rect, t)
         # 相机统一给三块内容定倾角与深度，背景、警示带与页眉仍贴着屏幕
         self._update_camera(t)
@@ -547,9 +581,8 @@ class BootView(QWidget):
         anchor_x, anchor_y, depth = self._project3((GUN_X, GUN_Y, GUN_Z))
         gain = GUN_SCALE * CAM_FOCAL / depth
         center = QPointF(anchor_x + drift, anchor_y + bob)
-        # 用摆动而不是整圈自转：转满一圈会经过正侧面，那时只剩一条竖线，
-        # 悬浮展示要的是始终能认出轮廓的三分之四视角。拖动仍然可以自由旋转。
-        yaw = -0.30 + 0.62 * math.sin(t * 0.55) + self._yaw - self._cam_yaw
+        # 一圈圈地转：0.95 rad/s，五秒里大约转四分之三圈，能看清轮廓也看得出在转。
+        yaw = -0.30 + 0.95 * t + self._yaw - self._cam_yaw
         pitch = 0.10 * math.sin(t * 0.5) + self._pitch + self._cam_pitch
         reveal_x = -0.95 + 2.0 * _ease_out(appear)
 
@@ -722,6 +755,8 @@ class BootView(QWidget):
         value = self._progress(t) if progress is None else progress
         center = self._disc_center()
         grow = (0.88 + 0.12 * appear) * scale_k
+        self._model = self._disc_spin(
+            QRectF(center.x() - DISC_R, center.y() - DISC_R, DISC_R * 2, DISC_R * 2), t)
         _px, _py, depth = self._project3((0.0, 0.0, 0.0))
         face = self._disc_face(t, value, grow)
 
@@ -747,6 +782,7 @@ class BootView(QWidget):
         painter.setPen(QPen(_color(C_ORANGE, 70), 1.1))
         painter.drawPath(self._circle_path(0.0, 0.0, DISC_R + 2.0))
         painter.restore()
+        self._model = None
 
     def _paint_disc_wall(self, painter):
         """沿盘面法线偏移画一圈侧壁：厚度感靠这圈暗色立面撑住。"""
