@@ -1177,22 +1177,24 @@ class SplashView(QWidget):
     def paint_push(self, painter, rect, progress):
         """镜头前推（画在窗口叠加层上，progress 0→1）。
 
-        不是把整页截图整体放大，而是分层实时渲染：
-        背景网格与辉光加速外扩；虫洞环和径向速度线从焦点飞出；枪身粒子继续
-        旋转变形并螺旋外扩、拉出尾迹；标题、标尺、授权行等控件各自放大并
-        更早淡出；最后整层淡出，露出下方已经开始入场的主界面。
+        分层的先后顺序决定“穿过去”的感觉：背景网格先让开，主界面在它后面
+        已经浮现；虫洞环、粒子和控件还在镜头前掠过，最后才散尽；外框几乎
+        不动，留到末尾与主界面的描线交接；暖光挂在接缝上，由主界面的暖光
+        接住。这样两页是在同一段运动里叠化的，而不是先结束再切换。
         """
         p = _clamp(progress)
         acc = p ** 1.55
         cx = rect.center().x()
         cy = rect.center().y() - GUN_LIFT
         focus = QPointF(cx, cy)
-        out = 1.0 - _smooth(_clamp((p - 0.52) / 0.48))
+        # 背景墙先于前景让开：透过散开的粒子先看见主界面
+        bg_out = 1.0 - _smooth(_clamp((p - 0.46) / 0.34))
+        fg_out = 1.0 - _smooth(_clamp((p - 0.58) / 0.38))
         t = self._push_t0 + p * 0.78
 
         # 1. 背景层：网格与辉光随镜头加速放大
         painter.save()
-        painter.setOpacity(out)
+        painter.setOpacity(bg_out)
         if self._backdrop is not None:
             scale_bg = 1.0 + 2.8 * acc
             painter.translate(focus)
@@ -1205,13 +1207,13 @@ class SplashView(QWidget):
 
         # 2. 虫洞：环与径向速度线
         if p > 0.015:
-            self._paint_warp_tunnel(painter, rect, focus, acc, p, out)
+            self._paint_warp_tunnel(painter, rect, focus, acc, p, fg_out)
 
         # 3. 粒子层：实时变形 + 外扩 + 尾迹
-        self._paint_push_particles(painter, rect, t, focus, p, acc, out)
+        self._paint_push_particles(painter, rect, t, focus, p, acc, fg_out)
 
-        # 4. 界面控件层：逐层放大并更快淡出
-        ui_out = 1.0 - _smooth(_clamp((p - 0.10) / 0.55))
+        # 4. 界面控件（不含外框）：逐层放大并更快淡出
+        ui_out = 1.0 - _smooth(_clamp((p - 0.12) / 0.62))
         if ui_out > 0.002:
             scale_ui = 1.0 + 1.85 * acc
             painter.save()
@@ -1219,20 +1221,33 @@ class SplashView(QWidget):
             painter.translate(focus)
             painter.scale(scale_ui, scale_ui)
             painter.translate(-focus)
-            self._paint_frame(painter, 1.0)
             self._paint_scales(painter, rect, 1.0)
             self._paint_titles(painter, rect, 1.0)
             self._paint_auth(painter, rect, 1.0)
             self._paint_footer(painter, rect, 1.0)
             painter.restore()
 
-        # 5. 穿出的暖光：从焦点泛开，掩盖画面切换
-        bloom = math.sin(_clamp((p - 0.18) / 0.82) * math.pi) ** 1.3
-        if bloom > 0.001 and out > 0.0:
+        # 5. 外框：几乎固定在窗口边缘，留到末尾与主界面的描线交接
+        frame_out = 1.0 - _smooth(_clamp((p - 0.68) / 0.27))
+        if frame_out > 0.002:
+            frame_scale = 1.0 + 0.06 * acc
+            painter.save()
+            painter.setOpacity(frame_out)
+            painter.translate(focus)
+            painter.scale(frame_scale, frame_scale)
+            painter.translate(-focus)
+            self._paint_frame(painter, 1.0)
+            painter.restore()
+
+        # 6. 穿出的暖光：挂在接缝上，叠加层退场后由主界面的暖光接住
+        bloom = math.sin(_clamp((p - 0.16) / 0.74) * math.pi) ** 1.25
+        bloom_out = 1.0 - _smooth(_clamp((p - 0.66) / 0.34))
+        strength = bloom * bloom_out
+        if strength > 0.001:
             radius = 160.0 + 360.0 * p
             gradient = QRadialGradient(focus, radius)
-            gradient.setColorAt(0.0, QColor(246, 224, 202, int(110 * bloom * out)))
-            gradient.setColorAt(0.4, QColor(233, 172, 116, int(46 * bloom * out)))
+            gradient.setColorAt(0.0, QColor(246, 224, 202, int(110 * strength)))
+            gradient.setColorAt(0.4, QColor(233, 172, 116, int(46 * strength)))
             gradient.setColorAt(1.0, QColor(233, 172, 116, 0))
             painter.save()
             painter.setPen(Qt.PenStyle.NoPen)

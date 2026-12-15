@@ -7,11 +7,12 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 
 import sys
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from src.core import i18n, paths, settings, updater
 from src.ui.about_view import AboutView
-from src.ui.frame import ShellWindow
+from src.ui.frame import PUSH_DURATION, ShellWindow
 from src.ui.main_view import MainView
 from src.ui.settings_view import SettingsView
 from src.ui.splash import SplashView
@@ -40,8 +41,9 @@ def main():
     window.stack.addWidget(update_view)
 
     def enter_main():
-        main_view.start()
+        # 主界面晚一拍入场：叠加层开始让开时它正在落位，而不是先摆好等揭幕
         window.push_page(main_view, splash.paint_push)
+        QTimer.singleShot(int(PUSH_DURATION * 0.38), main_view.start)
 
     def open_main():
         window.set_page(main_view, back=True)
