@@ -324,6 +324,13 @@ class SplashView(QWidget):
         self._last = 0.0
         self._timer.start(int(STEP * 1000))
 
+    def refresh_texts(self):
+        """语言切换后重新取文案并重绘。"""
+        self._text_title = tr("splash.title")
+        self._text_enter = tr("splash.enter")
+        self._text_offline = tr("splash.footer_offline")
+        self.update()
+
     def _warm_text(self):
         """进程内第一次 drawText 要枚举字体库，实测 400ms 量级。
 

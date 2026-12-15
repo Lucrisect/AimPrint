@@ -12,6 +12,7 @@ EDGE = "#252932"
 EDGE_HI = "#454c58"
 TEXT = "#e8e4dc"
 TEXT_DIM = "#6f7681"
+TEXT_FAINT = "#5d636d"
 ACCENT = "#c0703a"
 ACCENT_HI = "#e6a469"
 

@@ -5,12 +5,18 @@ i18n
 内联而非外挂 JSON：Nuitka 打包时字典跟着模块进 exe，不会因为漏带数据目录
 而在成品里显示键名。代价是文案与代码同处一个文件，文案变多时要拆成分表模块。
 
+语言偏好有三档：跟随系统（system）、简体中文（zh_CN）、English（en_US）。
+运行时切换调 set_preference()，各视图重绘前再调 tr() 即可拿到新文案。
+
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
 from PySide6.QtCore import QLocale
 
 DEFAULT_LANG = "zh_CN"
+SUPPORTED_LANGUAGES = ("zh_CN", "en_US")
+LANGUAGE_SYSTEM = "system"
+LANGUAGE_PREFERENCES = (LANGUAGE_SYSTEM,) + SUPPORTED_LANGUAGES
 
 # 键名 <模块>.<用途>，英文小写加下划线。新增文案必须两档同时补，
 # test/test_i18n.py 会拦下漏补的那一边。
@@ -22,6 +28,44 @@ _CATALOG = {
         "main_view.subtitle": "本地校准环境",
         "main_view.placeholder_title": "训练场尚未接入",
         "main_view.placeholder_desc": "3D 场景与标定流程将在下一阶段接入",
+        "common.back": "返回",
+        "common.cancel": "取消",
+        "nav.settings": "设置",
+        "settings.title": "设置",
+        "settings.general": "常规",
+        "settings.about": "关于",
+        "settings.language": "语言",
+        "settings.language_hint": "选择界面显示语言，立即生效",
+        "settings.language_system": "跟随系统",
+        "settings.language_zh": "简体中文",
+        "settings.language_en": "English",
+        "about.title": "关于",
+        "about.tagline": "离线瞄准训练与灵敏度标定工具",
+        "about.description": "内置 3D 射击训练场，不依赖外部游戏。标定数据只保存在本机，离线即可完成训练与校准。",
+        "about.version": "版本 {version}",
+        "about.publisher": "出品",
+        "about.features_label": "特性",
+        "about.feature_range": "内置 3D 射击训练场",
+        "about.feature_calibration": "灵敏度标定与逐步收敛",
+        "about.feature_local": "离线运行，数据仅存本机",
+        "about.update_label": "版本更新",
+        "about.check_update": "检查更新",
+        "about.download": "下载并安装",
+        "update.current_version": "当前版本 {version}",
+        "update.changelog": "更新日志",
+        "update.empty_log": "暂无更新说明",
+        "update.checking": "正在检查更新…",
+        "update.latest": "已是最新版本",
+        "update.available": "发现新版本 {version}",
+        "update.failed": "检查更新失败，请检查网络后重试",
+        "update.downloading": "正在下载更新…",
+        "update.downloading_pct": "正在下载更新 {percent}%",
+        "update.verifying": "正在校验安装包…",
+        "update.download_failed": "下载失败，请重试",
+        "update.cancelled": "已取消下载",
+        "update.installing": "正在启动安装程序…",
+        "update.launch_failed": "无法启动安装程序",
+        "update.retry": "重试",
     },
     "en_US": {
         "splash.title": "Verifying Access",
@@ -30,6 +74,44 @@ _CATALOG = {
         "main_view.subtitle": "Local Calibration Range",
         "main_view.placeholder_title": "Range not connected",
         "main_view.placeholder_desc": "3D scene and calibration flow arrive in the next stage",
+        "common.back": "Back",
+        "common.cancel": "Cancel",
+        "nav.settings": "Settings",
+        "settings.title": "Settings",
+        "settings.general": "General",
+        "settings.about": "About",
+        "settings.language": "Language",
+        "settings.language_hint": "Choose the interface language. Applies immediately.",
+        "settings.language_system": "System",
+        "settings.language_zh": "简体中文",
+        "settings.language_en": "English",
+        "about.title": "About",
+        "about.tagline": "Offline aim training and sensitivity calibration",
+        "about.description": "A built-in 3D shooting range with no external game required. Calibration data stays on this device, and everything works offline.",
+        "about.version": "Version {version}",
+        "about.publisher": "Published by",
+        "about.features_label": "Highlights",
+        "about.feature_range": "Built-in 3D shooting range",
+        "about.feature_calibration": "Sensitivity calibration with guided convergence",
+        "about.feature_local": "Offline by design; data stays local",
+        "about.update_label": "Updates",
+        "about.check_update": "Check for Updates",
+        "about.download": "Download and Install",
+        "update.current_version": "Current version {version}",
+        "update.changelog": "Changelog",
+        "update.empty_log": "No release notes provided",
+        "update.checking": "Checking for updates…",
+        "update.latest": "You are up to date",
+        "update.available": "New version {version} available",
+        "update.failed": "Could not check for updates. Check your connection and try again.",
+        "update.downloading": "Downloading update…",
+        "update.downloading_pct": "Downloading update {percent}%",
+        "update.verifying": "Verifying package…",
+        "update.download_failed": "Download failed. Please try again.",
+        "update.cancelled": "Download cancelled",
+        "update.installing": "Starting installer…",
+        "update.launch_failed": "Could not start the installer",
+        "update.retry": "Retry",
     },
 }
 
@@ -46,9 +128,53 @@ def _pick_language():
     return "en_US" if first.startswith("en") else DEFAULT_LANG
 
 
+def system_language():
+    """当前系统 UI 对应的受支持语言。"""
+    return _pick_language()
+
+
+_pref = LANGUAGE_SYSTEM
 _lang = _pick_language()
 _catalog = _CATALOG.get(_lang) or _CATALOG[DEFAULT_LANG]
 _fallback = _CATALOG[DEFAULT_LANG]
+
+
+def resolve_language(preference):
+    """把语言偏好解析为实际生效的语言；非具体语言一律按跟随系统处理。"""
+    if preference in SUPPORTED_LANGUAGES:
+        return preference
+    return _pick_language()
+
+
+def get_language():
+    """当前实际生效的界面语言。"""
+    return _lang
+
+
+def get_preference():
+    """当前语言偏好：system / zh_CN / en_US。"""
+    return _pref
+
+
+def set_preference(preference):
+    """设置语言偏好并立即解析生效语言；非法偏好直接忽略。"""
+    global _pref, _lang, _catalog
+    if preference not in LANGUAGE_PREFERENCES:
+        return False
+    _pref = preference
+    _lang = resolve_language(preference)
+    _catalog = _CATALOG[_lang]
+    return True
+
+
+def set_language(lang):
+    """直接切到某一受支持的具体语言（不改变语言偏好）。调用方负责重绘界面。"""
+    global _lang, _catalog
+    if lang not in _CATALOG:
+        return False
+    _lang = lang
+    _catalog = _CATALOG[lang]
+    return True
 
 
 def tr(key, **kwargs):
