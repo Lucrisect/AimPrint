@@ -5,6 +5,7 @@ AimPrint 入口：加载用户配置，创建无边框窗口，先播启动动�
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
+import os
 import sys
 
 from PySide6.QtCore import QTimer
@@ -20,6 +21,24 @@ from src.ui.splash import SplashView
 from src.ui.update_view import UpdateView
 
 
+def make_boot():
+    """开机自检页：默认走 GPU 渲染，环境变量关掉或 GL 起不来时回退软件版。"""
+    if os.environ.get("AIMPRINT_BOOT_GL", "1").strip() == "0":
+        boot = BootView()
+        print(f"[boot] 渲染路径：{boot.renderer_info()}（AIMPRINT_BOOT_GL=0）")
+        return boot
+    try:
+        from src.ui.boot_gl import BootGLView
+        boot = BootGLView()
+        print(f"[boot] 渲染路径：{boot.renderer_info()}")
+        return boot
+    except Exception as error:
+        # GL 初始化已经在 BootGLView 里试过并失败了，这里只负责让程序继续跑
+        boot = BootView()
+        print(f"[boot] 渲染路径：{boot.renderer_info()}（GL 不可用：{error}）")
+        return boot
+
+
 def main():
     paths.ensure_dirs()
     settings.ensure_config()
@@ -31,7 +50,7 @@ def main():
 
     window = ShellWindow()
     splash = SplashView()
-    boot = BootView()
+    boot = make_boot()
     main_view = MainView()
     settings_view = SettingsView()
     about_view = AboutView()

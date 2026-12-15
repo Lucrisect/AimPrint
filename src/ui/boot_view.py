@@ -184,6 +184,10 @@ class BootView(QWidget):
         }
         self.update()
 
+    def renderer_info(self):
+        """与 BootGLView 同名接口：这条路径是软件绘制。"""
+        return "CPU · QPainter（软件 3D）"
+
     def start(self):
         self._t = 0.0
         self._done = False
