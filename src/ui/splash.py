@@ -1,6 +1,7 @@
 """
 splash
-启动动画与授权入口：粒子从四面飞入、拼装成 3D 枪械，点击后整屏碎裂进入主界面。
+启动动画与授权入口：粒子从四面飞入、拼装成 3D 枪械，点击后进度条推进，
+走满后镜头前推进入主界面。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -22,7 +23,20 @@ TITLE_IN = (1.72, 2.18)
 AUTH_IN = (2.10, 2.50)
 SCAN_START = 2.24
 SCAN_PERIOD = 2.9
-GRANT_DUR = 0.95
+# 点击授权后：文字收拢淡出，左右箭头朝各自指向的方向相对飞出，
+# 身后拖出进度条的两半，在中心汇合成一整条；进度走满停留一瞬，
+# 再把镜头交给窗口前推过渡。
+MORPH_FLY_START = 0.05
+MORPH_FLY_DUR = 0.30
+# 箭头飞到中心前就开始收窄淡出；淡出到 60% 时进度条起跑，两者短暂重叠。
+MORPH_FADE_START = 0.70   # 以飞行进度 fly_k 计
+ARROW_FADE_DONE = 0.60    # 箭头已消失 60% 的时刻进度开始
+MORPH_FLY_END = MORPH_FLY_START + MORPH_FLY_DUR
+MORPH_PROGRESS_START = MORPH_FLY_START + (
+    MORPH_FADE_START + (1.0 - MORPH_FADE_START) * ARROW_FADE_DONE) * MORPH_FLY_DUR
+PROGRESS_DUR = 1.05
+PROGRESS_HOLD = 0.12
+GRANT_DUR = MORPH_PROGRESS_START + PROGRESS_DUR + PROGRESS_HOLD
 STEP = 0.016
 
 FOCAL = 3.6
@@ -57,6 +71,12 @@ MORPH_LAG = 0.16
 
 # 待机页两侧的标尺：撑住枪周围的空白，与标题一起淡入。
 SCALE_INSET = 62.0
+
+# 镜头前推：持续时长由 frame.PUSH_DURATION 驱动，这里放推进过程中的节奏参数。
+PUSH_SPIN = 0.62
+PUSH_PITCH = 0.10
+PUSH_TWIST = 0.36
+PUSH_DOLLY = 0.56
 
 
 def _clamp(value, low=0.0, high=1.0):
@@ -274,7 +294,7 @@ def _build_guns():
 
 
 class SplashView(QWidget):
-    """启动动画页，动画结束后等待点击，点击后播放碎裂转场。"""
+    """启动动画页，动画结束后等待点击；点击后走进度条，走满后由窗口负责镜头前推。"""
 
     granted = Signal()
 
@@ -285,14 +305,15 @@ class SplashView(QWidget):
 
         self._t = 0.0
         self._grant_t = 0.0
+        self._push_t0 = 0.0
         self._hover = False
         self._built = False
         self._warmed = False
         self._points = []
         self._deltas = []
-        self._slices = []
-        self._snap = None
+        self._push_lags = []
         self._backdrop = None
+        self._warp_streaks = None
         self._frame = QRectF()
         self._outline = QPainterPath()
 
@@ -306,7 +327,9 @@ class SplashView(QWidget):
         self._caption_font = self._make_font(10, 7.0, QFont.Weight.Medium)
         self._auth_font = self._make_font(14, 2.5, QFont.Weight.Medium)
         self._foot_font = self._make_font(11, 0.5, QFont.Weight.Normal)
+        self._progress_font = self._make_font(10, 0.4, QFont.Weight.Medium)
         self._auth_metrics = QFontMetrics(self._auth_font)
+        self._progress_metrics = QFontMetrics(self._progress_font)
 
         # 文案只在初始化取一次：授权行要按实际字宽排版，逐字入场要按字数排相位，
         # 每帧查一次表既没必要，也让布局代码读起来更绕。
@@ -348,6 +371,7 @@ class SplashView(QWidget):
         for font, text in ((self._title_font, self._text_title),
                            (self._caption_font, "A I M P R I N T"),
                            (self._auth_font, f">>> {self._text_enter} <<<"),
+                           (self._progress_font, "100%"),
                            (self._foot_font, self._text_offline + " © 2026 Lucrisect")):
             painter.setFont(font)
             painter.drawText(QPointF(4, 40), text)
@@ -391,8 +415,22 @@ class SplashView(QWidget):
             deltas.append((mx - x, my - y, mz - z))
         self._points = points
         self._deltas = deltas
+        # 前推时每个粒子的外扩相位：按固定模式错开，枪身才会散成流而不是整体缩放。
+        self._push_lags = [((index * 37) % 19) / 18.0 for index in range(len(points))]
+        self._build_warp_streaks()
 
         self._backdrop = self._build_backdrop()
+
+    def _build_warp_streaks(self):
+        """虫洞速度线：固定角度与相位，推进时按进度沿径向飞出。"""
+        rng = random.Random(20261215)
+        streaks = []
+        for index in range(58):
+            angle = rng.uniform(0.0, math.tau)
+            streaks.append((math.cos(angle), math.sin(angle),
+                            rng.uniform(0.0, 1.0), rng.uniform(0.55, 1.25),
+                            rng.uniform(0.0, 1.0), index % 5 == 0))
+        self._warp_streaks = streaks
 
     def _build_backdrop(self):
         """底色、网格、辉光都是静止的，每帧重画纯属白烧。预先烤成一张图。"""
@@ -424,16 +462,16 @@ class SplashView(QWidget):
         delta = min(max(now - self._last, 0.0), 0.1)
         self._last = now
 
+        self._t += delta
         if self._grant_t > 0.0:
             self._grant_t += delta
             if self._grant_t >= GRANT_DUR:
-                self._grant_t = GRANT_DUR
                 self._timer.stop()
+                self._grant_t = GRANT_DUR
+                self._push_t0 = self._t
                 self.update()
                 self.granted.emit()
                 return
-        else:
-            self._t += delta
         self.update()
 
     def paintEvent(self, event):
@@ -452,10 +490,6 @@ class SplashView(QWidget):
         else:
             self._paint_grid(painter, rect)
             self._paint_glow(painter, rect)
-
-        if self._grant_t > 0.0:
-            self._paint_grant(painter, rect)
-            return
 
         self._paint_particles(painter, rect)
         self._paint_scanline(painter, rect)
@@ -534,6 +568,39 @@ class SplashView(QWidget):
             mark = top + p * (bottom - top)
             painter.drawLine(QPointF(x - 4, mark), QPointF(x + direction * 17, mark))
 
+    def _shape_points(self, t):
+        """返回（点位列表, 是否正处于变形, 转体量）。拼装完成后才按变形量加权。"""
+        mix, turn = _shape_mix(t)
+        if mix <= 0.0:
+            return self._points, False, turn
+
+        # 变形中才需要重建目标点列表；不变形的帧照旧直接吃 _points，不多付一次开销。
+        # 末三个是尾迹起点：回看 MORPH_TAIL 秒，取同一颗粒子当时的位置。
+        # 只回退位置、不回退姿态——转体本身整枪都在动，再给每个点拖一条尾，
+        # 一千多个点会把画面糊成一片，而且那段帧率会掉到 50 出头。
+        prev = _shape_mix(t - MORPH_TAIL)[0]
+        morphing = abs(mix - prev) > 0.012
+        span = 1.0 - MORPH_LAG
+        points = []
+        for (sx, sy, sz, ax, ay, az, delay, dur, tone, _a, _b, _c), (dx, dy, dz) \
+                in zip(self._points, self._deltas):
+            # 枪口先变、枪托后变，同一时刻动的只是枪身一段。
+            lag = MORPH_LAG * _clamp((0.9 - ax) / 1.7)
+            m = _smooth(_clamp((mix - lag) / span))
+            p = _smooth(_clamp((prev - lag) / span))
+            points.append((sx, sy, sz,
+                           ax + dx * m, ay + dy * m, az + dz * m,
+                           delay, dur, tone,
+                           ax + dx * p, ay + dy * p, az + dz * p))
+        return points, morphing, turn
+
+    def _pose_at(self, t, turn):
+        """返回（yaw, pitch）。拼装完成后改为小幅摆动，不做整圈自转。"""
+        settle = _smooth(_clamp((t - 0.55) / 2.0))
+        yaw = -1.02 + 0.70 * settle + 0.132 * math.sin(t * 0.54) + MORPH_TURN * turn
+        pitch = 0.22 - 0.06 * settle + 0.034 * math.sin(t * 0.35 + 1.1)
+        return yaw, pitch
+
     def _paint_particles(self, painter, rect):
         if not self._points:
             return
@@ -542,36 +609,8 @@ class SplashView(QWidget):
         cy = rect.center().y() - GUN_LIFT
         t = self._t
 
-        # 变形中才需要重建目标点列表；不变形的帧照旧直接吃 _points，不多付一次开销。
-        # 末三个是尾迹起点：回看 MORPH_TAIL 秒，取同一颗粒子当时的位置。
-        # 只回退位置、不回退姿态——转体本身整枪都在动，再给每个点拖一条尾，
-        # 一千多个点会把画面糊成一片，而且那段帧率会掉到 50 出头。
-        mix, turn = _shape_mix(t)
-        if mix > 0.0:
-            prev = _shape_mix(t - MORPH_TAIL)[0]
-            morphing = abs(mix - prev) > 0.012
-            span = 1.0 - MORPH_LAG
-            points = []
-            for (sx, sy, sz, ax, ay, az, delay, dur, tone, _a, _b, _c), (dx, dy, dz) \
-                    in zip(self._points, self._deltas):
-                # 枪口先变、枪托后变，同一时刻动的只是枪身一段。
-                lag = MORPH_LAG * _clamp((0.9 - ax) / 1.7)
-                m = _smooth(_clamp((mix - lag) / span))
-                p = _smooth(_clamp((prev - lag) / span))
-                points.append((sx, sy, sz,
-                               ax + dx * m, ay + dy * m, az + dz * m,
-                               delay, dur, tone,
-                               ax + dx * p, ay + dy * p, az + dz * p))
-        else:
-            morphing = False
-            points = self._points
-
-        # 拼装完成后改为小幅摆动，不做整圈自转——转到正侧就只剩一条线了。
-        # settle 必须用两端导数为零的曲线：线性斜坡在 2.25s 处速度突降到 0，
-        # 那一下就是「转一半停住」的来源。
-        settle = _smooth(_clamp((t - 0.55) / 2.0))
-        yaw = -1.02 + 0.70 * settle + 0.132 * math.sin(t * 0.54) + MORPH_TURN * turn
-        pitch = 0.22 - 0.06 * settle + 0.034 * math.sin(t * 0.35 + 1.1)
+        points, morphing, turn = self._shape_points(t)
+        yaw, pitch = self._pose_at(t, turn)
         ca, sa = math.cos(yaw), math.sin(yaw)
         cb, sb = math.cos(pitch), math.sin(pitch)
 
@@ -897,10 +936,12 @@ class SplashView(QWidget):
 
     def _paint_auth(self, painter, rect, progress):
         box = self._auth_rect(rect)
+        if self._grant_t > 0.0:
+            self._paint_grant(painter, box)
+            return
+
         breathe = 0.78 + 0.22 * math.sin(self._t * 2.4)
-        alpha = int(255 * progress * breathe)
-        if self._hover:
-            alpha = 255
+        alpha = 255 if self._hover else int(255 * progress * breathe)
 
         painter.setFont(self._auth_font)
         metrics = self._auth_metrics
@@ -930,6 +971,187 @@ class SplashView(QWidget):
             painter.drawLine(QPointF(box.left() + 8, box.bottom() + 2),
                              QPointF(box.right() - 8, box.bottom() + 2))
 
+    def _paint_grant(self, painter, box):
+        """点击授权后的按钮形态变化：箭头拉出空心槽，淡出中进度起跑。"""
+        t = self._grant_t
+        if t >= MORPH_FLY_END:
+            self._paint_progress(painter, box, t - MORPH_PROGRESS_START)
+        elif t >= MORPH_PROGRESS_START:
+            # 重叠段：进度先画在底槽上，尚未散尽的箭头压在最上层。
+            self._paint_progress(painter, box, t - MORPH_PROGRESS_START)
+            self._paint_auth_morph(painter, box, t, draw_track=False)
+        else:
+            self._paint_auth_morph(painter, box, t)
+
+    def _draw_arrow_run(self, painter, x, baseline, text, color):
+        """按与闲置态相同的字距画一组箭头（与 _paint_arrow_run 的步进一致）。"""
+        metrics = self._auth_metrics
+        spacing = self._auth_font.letterSpacing()
+        painter.setFont(self._auth_font)
+        painter.setPen(color)
+        for ch in text:
+            painter.drawText(QPointF(x, baseline), ch)
+            x += metrics.horizontalAdvance(ch) + spacing
+
+    def _paint_auth_morph(self, painter, box, t, draw_track=True):
+        """按钮 → 进度条的变形（t 为点击后经过的秒数）。
+
+        文字闪一下后压扁淡出；左右箭头朝各自指向的方向相对飞出
+        （左组向右、右组向左），箭头尖端像刻刀一样在身后拉出空心槽的
+        两半，到中心时正好接上成完整底槽；箭头溶掉，随后进度在槽里填充。
+        条内不出现任何高亮——亮色只留给进度本身。
+        """
+        center = box.center()
+        metrics = self._auth_metrics
+        baseline = center.y() + metrics.ascent() / 2.0 - 3.0
+        mid = self._text_enter
+        mid_w = metrics.horizontalAdvance(mid)
+        side_w = self._arrow_width(3)
+        gap = 13.0
+        track, _pct = self._progress_layout(box)
+        bar_y = track.center().y()
+
+        # 1. 文字：白热闪一下，再横向压扁、淡出，像被抽走。
+        melt = _smooth(_clamp(t / 0.15))
+        if melt < 1.0:
+            alpha = int(255 * (1.0 - melt) ** 1.2)
+            flash = math.sin(_clamp(t / 0.20) * math.pi) ** 1.5
+            col = QColor(int(230 + 25 * flash), int(164 + 80 * flash),
+                         int(105 + 125 * flash), alpha)
+            painter.save()
+            painter.setFont(self._auth_font)
+            painter.translate(center)
+            painter.scale(1.0 - 0.88 * melt, 1.0 - 0.2 * melt)
+            painter.setPen(col)
+            painter.drawText(QPointF(-mid_w / 2.0, baseline - center.y()), mid)
+            painter.restore()
+
+        # 2. 箭头起止位置：闲置时两组箭头的外沿正好对齐进度条两端；
+        #    飞到位时两组箭头在中心背靠背，各自的尖端正好落在中心线上。
+        left_from = center.x() - mid_w / 2.0 - gap - side_w
+        right_from = center.x() + mid_w / 2.0 + gap
+        left_end = center.x() - side_w
+        right_end = center.x()
+
+        def arrow_xs(k):
+            f = _smooth(k)
+            return (left_from + (left_end - left_from) * f,
+                    right_from + (right_end - right_from) * f)
+
+        fly_k = _clamp((t - MORPH_FLY_START) / MORPH_FLY_DUR)
+        left_x, right_x = arrow_xs(fly_k)
+
+        # 3. 空心槽：箭头尖端扫过的范围才露出槽体，裁切边正好压在箭头下面。
+        #    两半在中心线上对齐拼接，不需要额外补一块。
+        if draw_track and fly_k > 0.0:
+            left_tip = left_x + side_w
+            right_tip = right_x
+            if left_tip - track.left() > 0.5:
+                painter.save()
+                painter.setClipRect(QRectF(track.left(), track.top() - 1.0,
+                                          left_tip - track.left(), track.height() + 2.0))
+                self._paint_track(painter, track)
+                painter.restore()
+            if track.right() - right_tip > 0.5:
+                painter.save()
+                painter.setClipRect(QRectF(right_tip, track.top() - 1.0,
+                                          track.right() - right_tip, track.height() + 2.0))
+                self._paint_track(painter, track)
+                painter.restore()
+
+        # 4. 箭头本体：铜橙、带两层递减残影；临近中心时缩窄到 80% 并渐隐。
+        arrive = _clamp((fly_k - MORPH_FADE_START) / (1.0 - MORPH_FADE_START))
+        arrow_alpha = int(255 * (1.0 - arrive))
+        if arrow_alpha > 0:
+            squeeze = 1.0 - 0.20 * arrive
+            l_off = left_x - center.x()
+            r_off = right_x - center.x()
+
+            for back, weight in ((0.10, 0.10), (0.05, 0.28)):
+                if fly_k - back <= 0.0:
+                    continue
+                gl_x, gr_x = arrow_xs(fly_k - back)
+                ghost = QColor(214, 156, 104, int(arrow_alpha * weight))
+                self._draw_arrow_run(painter, gl_x, baseline, ">>>", ghost)
+                self._draw_arrow_run(painter, gr_x, baseline, "<<<", ghost)
+
+            # 尖端一点很淡的暖光，给运动一点速度感，但不至于被误认成进度。
+            glow_fade = (1.0 - arrive) ** 2
+            if glow_fade > 0.0:
+                for tip_off in (l_off + side_w - 4.0, r_off + 4.0):
+                    tip_x = center.x() + tip_off * squeeze
+                    glow = QRadialGradient(QPointF(tip_x, bar_y), 9.0)
+                    glow.setColorAt(0.0, QColor(244, 192, 144, int(78 * glow_fade)))
+                    glow.setColorAt(0.5, QColor(226, 160, 104, int(26 * glow_fade)))
+                    glow.setColorAt(1.0, QColor(226, 160, 104, 0))
+                    painter.setBrush(glow)
+                    painter.drawEllipse(QPointF(tip_x, bar_y), 9.0, 9.0)
+
+            col = QColor(232, 176, 122, arrow_alpha)
+            painter.save()
+            painter.translate(center.x(), baseline)
+            painter.scale(squeeze, 1.0)
+            self._draw_arrow_run(painter, l_off, 0.0, ">>>", col)
+            self._draw_arrow_run(painter, r_off, 0.0, "<<<", col)
+            painter.restore()
+
+    def _paint_track(self, painter, track):
+        """空心进度槽：一格暗底 + 一圈极细的中性描边（不抢进度的亮色）。"""
+        radius = track.height() / 2.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 10))
+        painter.drawRoundedRect(track, radius, radius)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        painter.drawRoundedRect(track.adjusted(0.5, 0.5, -0.5, -0.5),
+                                radius - 0.5, radius - 0.5)
+
+    def _progress_layout(self, box):
+        """进度条宽度与闲置态整行按钮同宽（两侧箭头外沿对齐条的两端），
+        百分比居中放在条的下方。"""
+        side_w = self._arrow_width(3)
+        mid_w = self._auth_metrics.horizontalAdvance(self._text_enter)
+        track_w, track_h = mid_w + 2 * 13.0 + 2 * side_w, 5.0
+        cx = box.center().x()
+        cy = box.center().y()
+        track = QRectF(cx - track_w / 2.0, cy - track_h / 2.0, track_w, track_h)
+        pct = QRectF(cx - 40.0, track.bottom() + 7.0, 80.0, 16.0)
+        return track, pct
+
+    def _paint_progress(self, painter, box, local_t):
+        appear = _clamp(local_t / 0.14)
+        raw = _clamp(local_t / PROGRESS_DUR)
+        value = _smooth(raw)
+        track, pct_rect = self._progress_layout(box)
+
+        # 空心底槽
+        self._paint_track(painter, track)
+
+        # 已填充部分：从左到右的铜橙渐变
+        fill_w = track.width() * value
+        if fill_w > 0.1:
+            fill = QRectF(track.left(), track.top(), fill_w, track.height())
+            gradient = QLinearGradient(track.left(), 0, track.right(), 0)
+            gradient.setColorAt(0.0, QColor(176, 99, 52, int(255 * appear)))
+            gradient.setColorAt(1.0, QColor(236, 178, 122, int(255 * appear)))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(gradient)
+            painter.drawRoundedRect(fill, track.height() / 2.0, track.height() / 2.0)
+
+            # 头部柔光，让前进的端点有一点温度
+            head = QPointF(track.left() + fill_w, track.center().y())
+            glow = QRadialGradient(head, 13.0)
+            glow.setColorAt(0.0, QColor(255, 226, 196, int(140 * appear)))
+            glow.setColorAt(0.5, QColor(236, 172, 116, int(56 * appear)))
+            glow.setColorAt(1.0, QColor(236, 172, 116, 0))
+            painter.setBrush(glow)
+            painter.drawEllipse(head, 13.0, 13.0)
+
+        painter.setFont(self._progress_font)
+        painter.setPen(QColor(156, 142, 126, int(220 * appear)))
+        text = f"{int(round(value * 100))}%"
+        painter.drawText(pct_rect, Qt.AlignmentFlag.AlignCenter, text)
+
     def _paint_footer(self, painter, rect, progress):
         alpha = int(150 * progress)
         painter.setFont(self._foot_font)
@@ -946,75 +1168,278 @@ class SplashView(QWidget):
                          Qt.AlignmentFlag.AlignRight, version)
 
     def _begin_grant(self):
-        self._snap = self.grab()
-        dpr = self._snap.devicePixelRatio() or 1.0
-        width, height = self.width(), self.height()
-        cols, rows = 20, 13
-        cell_w, cell_h = width / cols, height / rows
-        cx, cy = width / 2.0, height / 2.0
-        rng = random.Random(7)
+        """点击授权：按钮先坍缩成进度条并走满，走满后由 _tick 发出 granted。"""
+        self._hover = False
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._grant_t = 1e-4  # 置为非零，标记授权流程已开始
+        self.update()
 
-        slices = []
-        for row in range(rows):
-            for col in range(cols):
-                left, top = col * cell_w, row * cell_h
-                px, py = left + cell_w / 2.0, top + cell_h / 2.0
-                source = QRectF(left * dpr, top * dpr, cell_w * dpr, cell_h * dpr)
-                angle = math.atan2(py - cy, px - cx) + rng.uniform(-0.34, 0.34)
-                speed = rng.uniform(200, 880)
-                slices.append((source, px, py,
-                               math.cos(angle) * speed, math.sin(angle) * speed,
-                               rng.uniform(-42, 42), rng.uniform(0.0, 0.14)))
-        self._slices = slices
-        self._grant_t = 0.001  # 置为非零，标记转场已开始
+    def paint_push(self, painter, rect, progress):
+        """镜头前推（画在窗口叠加层上，progress 0→1）。
 
-    def _paint_grant(self, painter, rect):
-        progress = _clamp(self._grant_t / GRANT_DUR)
-        painter.fillRect(rect, QColor(theme.BG))
+        分层的先后顺序决定“穿过去”的感觉：背景网格先让开，主界面在它后面
+        已经浮现；虫洞环、粒子和控件还在镜头前掠过，最后才散尽；外框几乎
+        不动，留到末尾与主界面的描线交接；暖光挂在接缝上，由主界面的暖光
+        接住。这样两页是在同一段运动里叠化的，而不是先结束再切换。
+        """
+        p = _clamp(progress)
+        acc = p ** 1.55
+        cx = rect.center().x()
+        cy = rect.center().y() - GUN_LIFT
+        focus = QPointF(cx, cy)
+        # 背景墙先于前景让开：透过散开的粒子先看见主界面
+        bg_out = 1.0 - _smooth(_clamp((p - 0.46) / 0.34))
+        fg_out = 1.0 - _smooth(_clamp((p - 0.58) / 0.38))
+        t = self._push_t0 + p * 0.78
 
-        center = rect.center()
-        wave = _clamp(progress / 0.42)
-        if wave < 1.0:
-            radius = 60 + wave * 720
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(233, 172, 116, int(150 * (1 - wave))), 2.0))
-            painter.drawEllipse(center, radius, radius)
+        # 1. 背景层：网格与辉光随镜头加速放大
+        painter.save()
+        painter.setOpacity(bg_out)
+        if self._backdrop is not None:
+            scale_bg = 1.0 + 2.8 * acc
+            painter.translate(focus)
+            painter.scale(scale_bg, scale_bg)
+            painter.translate(-focus)
+            painter.drawPixmap(0, 0, self._backdrop)
+        else:
+            painter.fillRect(rect, QColor(theme.BG))
+        painter.restore()
 
-        if self._snap is not None:
-            dpr = self._snap.devicePixelRatio() or 1.0
-            for source, px, py, vx, vy, spin, delay in self._slices:
-                local = _clamp((progress - delay) / max(0.01, 1.0 - delay))
-                eased = local ** 2.0
-                x = px + vx * eased * GRANT_DUR
-                y = py + vy * eased * GRANT_DUR
-                scale = 1.0 - 0.10 * eased
-                w, h = source.width() / dpr * scale, source.height() / dpr * scale
-                painter.setOpacity((1.0 - local) ** 1.25)
-                painter.save()
-                painter.translate(x, y)
-                painter.rotate(spin * eased)
-                target = QRectF(-w / 2.0, -h / 2.0, w, h)
-                painter.drawPixmap(target, self._snap, source)
-                if local < 0.22:
-                    painter.fillRect(target, QColor(233, 172, 116, int(30 * (1 - local / 0.22))))
-                if local < 0.34:
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(QPen(QColor(233, 172, 116, int(64 * (1 - local / 0.34))), 1))
-                    painter.drawRect(target)
-                painter.restore()
-        painter.setOpacity(1.0)
+        # 2. 虫洞：环与径向速度线
+        if p > 0.015:
+            self._paint_warp_tunnel(painter, rect, focus, acc, p, fg_out)
 
-        flash = max(0.0, 1.0 - progress / 0.10)
-        if flash > 0:
-            gradient = QRadialGradient(center, 520)
-            gradient.setColorAt(0.0, QColor(245, 232, 218, int(120 * flash)))
-            gradient.setColorAt(0.6, QColor(233, 172, 116, int(46 * flash)))
+        # 3. 粒子层：实时变形 + 外扩 + 尾迹
+        self._paint_push_particles(painter, rect, t, focus, p, acc, fg_out)
+
+        # 4. 界面控件（不含外框）：逐层放大并更快淡出
+        ui_out = 1.0 - _smooth(_clamp((p - 0.12) / 0.62))
+        if ui_out > 0.002:
+            scale_ui = 1.0 + 1.85 * acc
+            painter.save()
+            painter.setOpacity(ui_out)
+            painter.translate(focus)
+            painter.scale(scale_ui, scale_ui)
+            painter.translate(-focus)
+            self._paint_scales(painter, rect, 1.0)
+            self._paint_titles(painter, rect, 1.0)
+            self._paint_auth(painter, rect, 1.0)
+            self._paint_footer(painter, rect, 1.0)
+            painter.restore()
+
+        # 5. 外框：几乎固定在窗口边缘，留到末尾与主界面的描线交接
+        frame_out = 1.0 - _smooth(_clamp((p - 0.68) / 0.27))
+        if frame_out > 0.002:
+            frame_scale = 1.0 + 0.06 * acc
+            painter.save()
+            painter.setOpacity(frame_out)
+            painter.translate(focus)
+            painter.scale(frame_scale, frame_scale)
+            painter.translate(-focus)
+            self._paint_frame(painter, 1.0)
+            painter.restore()
+
+        # 6. 穿出的暖光：挂在接缝上，叠加层退场后由主界面的暖光接住
+        bloom = math.sin(_clamp((p - 0.16) / 0.74) * math.pi) ** 1.25
+        bloom_out = 1.0 - _smooth(_clamp((p - 0.66) / 0.34))
+        strength = bloom * bloom_out
+        if strength > 0.001:
+            radius = 160.0 + 360.0 * p
+            gradient = QRadialGradient(focus, radius)
+            gradient.setColorAt(0.0, QColor(246, 224, 202, int(110 * strength)))
+            gradient.setColorAt(0.4, QColor(233, 172, 116, int(46 * strength)))
             gradient.setColorAt(1.0, QColor(233, 172, 116, 0))
+            painter.save()
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(gradient)
             painter.drawRect(rect)
+            painter.restore()
+
+    def _paint_warp_tunnel(self, painter, rect, focus, acc, p, out):
+        """虫洞环与径向速度线：从焦点向外飞散。"""
+        fade_in = _clamp(p / 0.14)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for index in range(4):
+            travel = (acc * 1.45 + index / 4.0) % 1.0
+            radius = 52.0 + (travel ** 1.55) * 760.0
+            alpha = int(64 * out * fade_in * (1.0 - travel) ** 1.5
+                        * min(1.0, travel * 10.0))
+            if alpha <= 1:
+                continue
+            painter.setPen(QPen(QColor(233, 172, 116, alpha), 1.2))
+            painter.drawEllipse(focus, radius, radius)
+
+        for cos_a, sin_a, offset, length, bright, hot in self._warp_streaks or ():
+            travel = (acc * 1.9 + offset) % 1.0
+            r0 = 38.0 + travel * travel * 720.0
+            seg_len = (18.0 + 150.0 * travel * travel) * length
+            alpha = int((105 if hot else 66) * out * fade_in * bright
+                        * math.sin(travel * math.pi) ** 0.8)
+            if alpha <= 2:
+                continue
+            x0 = focus.x() + cos_a * r0
+            y0 = focus.y() + sin_a * r0
+            x1 = focus.x() + cos_a * (r0 + seg_len)
+            y1 = focus.y() + sin_a * (r0 + seg_len)
+            color = QColor(252, 238, 220, alpha) if hot else QColor(230, 164, 105, alpha)
+            pen = QPen(color, 1.5 if hot else 1.05)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+
+    def _paint_push_particles(self, painter, rect, t, focus, p, acc, out):
+        """推进时的粒子：相机拉近、整枪扭转、粒子错峰螺旋外扩并拖尾。"""
+        if not self._points:
+            return
+
+        points, _morphing, turn = self._shape_points(t)
+        base_yaw, base_pitch = self._pose_at(t, turn)
+
+        prev_p = max(0.0, p - 0.065)
+        prev_acc = prev_p ** 1.55
+
+        def params(extra):
+            yaw = base_yaw + PUSH_SPIN * extra
+            pitch = base_pitch + PUSH_PITCH * extra
+            twist = PUSH_TWIST * extra
+            return (math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch),
+                    math.cos(twist), math.sin(twist),
+                    DIST * (1.0 - PUSH_DOLLY * extra))
+
+        ca, sa, cb, sb, sc, ss, dist = params(acc)
+        pca, psa, pcb, psb, psc, pss, pdist = params(prev_acc)
+
+        left, top = rect.left() - 30.0, rect.top() - 30.0
+        right, bottom = rect.right() + 30.0, rect.bottom() + 30.0
+        cx, cy = focus.x(), focus.y()
+        dots = {}
+        trails = {}
+        show_trails = acc > 0.035
+        trail_alpha = (0.25 + 0.70 * acc) * out
+        lags = self._push_lags
+
+        for index, (sx, sy, sz, tx, ty, tz, delay, dur, tone, _gx, _gy, _gz) in enumerate(points):
+            k = (t - delay) / dur
+            if k <= 0.0:
+                x, y, z = sx, sy, sz
+                level_k = 0.40
+            else:
+                if k > 1.0:
+                    k = 1.0
+                eased = _ease_out(k)
+                x = sx + (tx - sx) * eased
+                y = sy + (ty - sy) * eased
+                z = sz + (tz - sz) * eased
+                level_k = 0.40 + 0.60 * eased
+
+            lag = lags[index]
+            factor = 1.0 + acc * (0.36 + 0.68 * lag) + acc * acc * 0.58
+
+            x1 = x * ca - z * sa
+            z1 = x * sa + z * ca
+            y2 = y * cb - z1 * sb
+            z2 = y * sb + z1 * cb
+            scale = FOCAL / (dist + z2) * BASE * factor
+            rx = x1 * scale
+            ry = -y2 * scale
+            px = cx + rx * sc - ry * ss
+            py = cy + rx * ss + ry * sc
+            depth = 0.5 + z2 * 0.9
+            if depth < 0.0:
+                depth = 0.0
+            elif depth > 1.0:
+                depth = 1.0
+
+            bucket = int(depth * (len(BUCKET_COLORS) - 1) + 0.5)
+            bright = level_k * tone * out
+            if bright <= 0.0:
+                continue
+            if bright > 1.0:
+                bright = 1.0
+            level = int(bright * 7.0 + 0.5)
+            if level <= 0:
+                continue
+
+            # 隔一个点画一条尾迹：相邻粒子本来挨得很近，抽掉一半既省开销，
+            # 画面也不会糊成一片毛刷。
+            if show_trails and not index & 1:
+                pfactor = 1.0 + prev_acc * (0.36 + 0.68 * lag) + prev_acc * prev_acc * 0.58
+                qx1 = x * pca - z * psa
+                qz1 = x * psa + z * pca
+                qy2 = y * pcb - qz1 * psb
+                qz2 = y * psb + qz1 * pcb
+                qscale = FOCAL / (pdist + qz2) * BASE * pfactor
+                qrx = qx1 * qscale
+                qry = -qy2 * qscale
+                qx = cx + qrx * psc - qry * pss
+                qy = cy + qrx * pss + qry * psc
+                seg2 = (qx - px) ** 2 + (qy - py) ** 2
+                if 16.0 < seg2 < 32400.0 and not (
+                        max(px, qx) < left or min(px, qx) > right
+                        or max(py, qy) < top or min(py, qy) > bottom):
+                    key_t = 1 if tone > 1.0 else 0
+                    seg = trails.get(key_t)
+                    if seg is None:
+                        seg = QPolygonF()
+                        trails[key_t] = seg
+                    seg.append(QPointF(qx, qy))
+                    seg.append(QPointF(px, py))
+
+            if left < px < right and top < py < bottom:
+                key = (bucket, level, 1 if tone > 1.0 else 0)
+                poly = dots.get(key)
+                if poly is None:
+                    poly = QPolygonF()
+                    dots[key] = poly
+                poly.append(QPointF(px, py))
+
+        # 尾迹先画，粒子头压在上面；按冷暖分成两组，少切几次画笔。
+        for hot, seg in trails.items():
+            if len(seg) < 2:
+                continue
+            if hot:
+                color = QColor(252, 238, 220, int(160 * trail_alpha))
+                width = 1.65
+            else:
+                color = QColor(214, 146, 92, int(150 * trail_alpha))
+                width = 1.15
+            pen = QPen(color, width)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.drawLines(seg)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        for (bucket, level, hot), poly in sorted(dots.items(), key=lambda item: item[0]):
+            ratio = level / 7.0
+            if hot:
+                r, g, b = HOT
+                alpha = int(255 * ratio)
+            else:
+                r, g, b, base_alpha = BUCKET_COLORS[bucket]
+                alpha = int(base_alpha * ratio)
+            if alpha <= 2:
+                continue
+            width = BUCKET_WIDTHS[bucket] * (0.72 + 0.4 * ratio)
+            if bucket >= 4:
+                pen = QPen(QColor(r, g, b, int(alpha * 0.10)), width * 2.2)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.drawPoints(poly)
+            pen = QPen(QColor(r, g, b, alpha), width)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawPoints(poly)
+            if bucket >= 4 and ratio > 0.55:
+                core = QPen(QColor(252, 240, 228, int(alpha * 0.82)), max(0.9, width * 0.42))
+                core.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(core)
+                painter.drawPoints(poly)
 
     def mouseMoveEvent(self, event):
+        if self._grant_t > 0.0:
+            event.accept()
+            return
         hover = self._auth_rect(QRectF(self.rect())).adjusted(-18, -10, 18, 10).contains(event.position())
         if hover != self._hover:
             self._hover = hover

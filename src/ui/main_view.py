@@ -7,9 +7,11 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 
 import math
 
-from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QPointF, QRectF,
-                            Qt, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QElapsedTimer,
+                            QPointF, QRectF, Qt, QTimer, QVariantAnimation,
+                            Signal)
+from PySide6.QtGui import (QColor, QFont, QPainter, QPainterPath, QPen,
+                           QRadialGradient)
 from PySide6.QtWidgets import QWidget
 
 from src.core.i18n import tr
@@ -17,7 +19,12 @@ from src.ui import theme
 
 RAIL_W = 76
 STEP = 0.016
-APPEAR_DUR = 0.6
+APPEAR_DUR = 0.68
+# 入场不是原地淡入，而是接着启动页的镜头继续落位：整体从略放大处缩回，
+# 左栏与内容区错开一点跟上，像穿出隧道后画面在眼前定住。
+APPEAR_SCALE = 0.065
+APPEAR_RAIL = 14.0
+APPEAR_LIFT = 12.0
 NAV_COUNT = 4
 NAV_TOP = 92
 NAV_GAP = 58
@@ -25,12 +32,8 @@ SWITCH_SHIFT = 30
 SWITCH_MS = 200
 
 
-def _ease_out(value):
-    return 1.0 - (1.0 - value) ** 3
-
-
 class MainView(QWidget):
-    """主界面：左侧竖排导航 + 中间内容区，进场时整体淡入上浮。"""
+    """主界面：左侧竖排导航 + 中间内容区，进场时从镜头推近处落位。"""
 
     settings_requested = Signal()
 
@@ -44,15 +47,23 @@ class MainView(QWidget):
         self._active = 0
         self._switch_anim = None
         self._switch_value = None
+        self._clock = QElapsedTimer()
+        self._last = 0.0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
 
     def start(self):
         self._t = 0.0
+        self._clock.restart()
+        self._last = 0.0
         self._timer.start(int(STEP * 1000))
 
     def _tick(self):
-        self._t += STEP
+        # 跟启动页一样按真实时间走：叠加层在侧渲染时，入场时长不会被拖长
+        now = self._clock.elapsed() / 1000.0
+        delta = min(max(now - self._last, 0.0), 0.1)
+        self._last = now
+        self._t += delta
         if self._t >= APPEAR_DUR:
             self._t = APPEAR_DUR
             self._timer.stop()
@@ -62,29 +73,76 @@ class MainView(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        progress = _ease_out(min(1.0, self._t / APPEAR_DUR)) if APPEAR_DUR else 1.0
+        raw = min(1.0, self._t / APPEAR_DUR) if APPEAR_DUR else 1.0
+        progress = raw * raw * (3.0 - 2.0 * raw)
         rect = QRectF(self.rect())
         clip = QPainterPath()
         clip.addRoundedRect(rect, theme.RADIUS, theme.RADIUS)
         painter.setClipPath(clip)
 
         painter.fillRect(rect, QColor(theme.SHELL))
-        painter.setOpacity(progress)
-        painter.translate(0, (1.0 - progress) * 10.0)
 
+        # 镜头落位前有一段放大余量，用启动页的网格与暖光垫在下面：
+        # 叠加层退场时，两页先在背景和光上接上，而不是整张画面被换掉。
+        residual = 1.0 - progress
+        if residual > 0.002:
+            self._paint_residual(painter, rect, residual)
+
+        focus = QPointF(rect.center().x(), rect.center().y() - 20.0)
+        scale = 1.0 + APPEAR_SCALE * residual
+        lift = residual
+        painter.save()
+        painter.setOpacity(progress)
+        painter.translate(focus)
+        painter.scale(scale, scale)
+        painter.translate(-focus)
+
+        # 左栏从左侧滑入，内容区稍后从下方浮上来，错开一点才有纵深。
+        painter.save()
+        painter.translate(-APPEAR_RAIL * lift, 0.0)
         self._paint_rail(painter, rect)
         self._paint_settings_button(painter, rect)
+        painter.restore()
+
+        painter.save()
+        painter.translate(0.0, APPEAR_LIFT * lift)
         self._paint_header(painter, rect)
         self._paint_body(painter, rect)
+        painter.restore()
+        painter.restore()
 
-        # 边缘细描线：最后绘制以免被导航栏盖住，撤销上浮使其贴合窗口圆角
-        painter.translate(0, -(1.0 - progress) * 10.0)
+        # 边缘细描线：不随缩放和位移走，始终贴合窗口圆角
+        painter.setOpacity(progress)
         painter.setPen(QPen(QColor(theme.EDGE_HI), 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5),
                                 theme.RADIUS, theme.RADIUS)
-
         painter.setOpacity(1.0)
+
+    @staticmethod
+    def _paint_residual(painter, rect, strength):
+        """启动页背景的残留：48px 网格与中心暖光，随落位一起淡出。"""
+        painter.save()
+        painter.setPen(QPen(QColor(255, 255, 255, int(5 * strength)), 1))
+        step = 48
+        x = rect.left() + step
+        while x < rect.right():
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            x += step
+        y = rect.top() + step
+        while y < rect.bottom():
+            painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
+            y += step
+
+        center = QPointF(rect.center().x(), rect.center().y() - 36.0)
+        gradient = QRadialGradient(center, 430.0)
+        gradient.setColorAt(0.0, QColor(198, 112, 58, int(26 * strength)))
+        gradient.setColorAt(0.55, QColor(198, 112, 58, int(8 * strength)))
+        gradient.setColorAt(1.0, QColor(198, 112, 58, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(gradient)
+        painter.drawRect(rect)
+        painter.restore()
 
     def _nav_rect(self, index):
         """左栏顶部四个导航项的命中区。"""
