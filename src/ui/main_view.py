@@ -5,7 +5,10 @@ main_view
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+import math
+
+from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QPointF, QRectF,
+                            Qt, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
@@ -15,6 +18,11 @@ from src.ui import theme
 RAIL_W = 76
 STEP = 0.016
 APPEAR_DUR = 0.6
+NAV_COUNT = 4
+NAV_TOP = 92
+NAV_GAP = 58
+SWITCH_SHIFT = 30
+SWITCH_MS = 200
 
 
 def _ease_out(value):
@@ -24,10 +32,18 @@ def _ease_out(value):
 class MainView(QWidget):
     """主界面：左侧竖排导航 + 中间内容区，进场时整体淡入上浮。"""
 
+    settings_requested = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
         self._t = 0.0
+        self._hover_settings = False
+        self._hover_nav = -1
+        self._active = 0
+        self._switch_anim = None
+        self._switch_value = None
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
 
@@ -57,6 +73,7 @@ class MainView(QWidget):
         painter.translate(0, (1.0 - progress) * 10.0)
 
         self._paint_rail(painter, rect)
+        self._paint_settings_button(painter, rect)
         self._paint_header(painter, rect)
         self._paint_body(painter, rect)
 
@@ -69,6 +86,17 @@ class MainView(QWidget):
 
         painter.setOpacity(1.0)
 
+    def _nav_rect(self, index):
+        """左栏顶部四个导航项的命中区。"""
+        cy = NAV_TOP + index * NAV_GAP
+        return QRectF(10, cy - 22, RAIL_W - 20, 44)
+
+    def _nav_at(self, pos):
+        for index in range(NAV_COUNT):
+            if self._nav_rect(index).contains(pos):
+                return index
+        return -1
+
     def _paint_rail(self, painter, rect):
         painter.fillRect(QRectF(rect.left(), rect.top(), RAIL_W, rect.height()), QColor(theme.BG))
         painter.setPen(QPen(QColor(theme.EDGE), 1))
@@ -76,20 +104,82 @@ class MainView(QWidget):
                          QPointF(rect.left() + RAIL_W, rect.bottom()))
 
         center_x = rect.left() + RAIL_W / 2.0
-        top = rect.top() + 92
-        gap = 58
+        for index in range(NAV_COUNT):
+            cy = rect.top() + NAV_TOP + index * NAV_GAP
+            active = index == self._active
+            hover = index == self._hover_nav and not active
+            box = self._nav_rect(index).translated(rect.left(), rect.top())
+            if active:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 10))
+                painter.drawRoundedRect(box, 10, 10)
+                painter.setBrush(QColor(theme.ACCENT))
+                painter.drawRoundedRect(QRectF(rect.left() + 14, cy - 11, 2.5, 22), 1.2, 1.2)
+            elif hover:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 6))
+                painter.drawRoundedRect(box, 10, 10)
 
-        for index in range(4):
-            cy = top + index * gap
-            active = index == 0
-            color = QColor(theme.ACCENT_HI) if active else QColor(theme.TEXT_DIM)
+            color = QColor(theme.ACCENT_HI if active else
+                           (theme.TEXT if hover else theme.TEXT_DIM))
             painter.setPen(QPen(color, 1.4))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             self._paint_icon(painter, index, QPointF(center_x, cy), color)
-            if active:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(theme.ACCENT))
-                painter.drawRoundedRect(QRectF(rect.left() + 14, cy - 11, 2.5, 22), 1.2, 1.2)
+
+    def _settings_rect(self):
+        """左栏底部的设置按钮命中区。"""
+        return QRectF(10, self.height() - 74, RAIL_W - 20, 56)
+
+    def _paint_settings_button(self, painter, rect):
+        box = self._settings_rect()
+        hover = self._hover_settings
+        color = QColor(theme.ACCENT_HI if hover else theme.TEXT_DIM)
+
+        if hover:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 10))
+            painter.drawRoundedRect(box, 10, 10)
+
+        center = QPointF(box.center().x(), box.top() + 21)
+        self._paint_gear(painter, center, color)
+
+        label_font = QFont()
+        label_font.setFamilies([theme.FONT_UI, "Microsoft YaHei", "Segoe UI"])
+        label_font.setPixelSize(10)
+        painter.setFont(label_font)
+        painter.setPen(color)
+        painter.drawText(QRectF(box.left(), box.top() + 35, box.width(), 16),
+                         Qt.AlignmentFlag.AlignCenter, tr("nav.settings"))
+
+    @staticmethod
+    def _paint_gear(painter, center, color):
+        """八齿齿轮轮廓，中心镂空。"""
+        teeth = 8
+        r_out, r_in, r_hole = 9.2, 6.6, 2.6
+        path = QPainterPath()
+        # 注意：PySide6 里在首次 moveTo 之前调用 setFillRule 会从原点拉出一条杂线，
+        # 这里只描边不需要填充规则，放到建完路径之后再设置。
+        for index in range(teeth):
+            base = index * math.tau / teeth
+            # 每个齿由两枚外缘点与两枚齿根点组成梯形，齿间由圆弧感折线衔接
+            for offset, radius in ((-0.23, r_in), (-0.13, r_out),
+                                   (0.13, r_out), (0.23, r_in)):
+                angle = base + offset * math.tau / teeth
+                point = QPointF(center.x() + math.cos(angle) * radius,
+                                center.y() + math.sin(angle) * radius)
+                if path.elementCount() == 0:
+                    path.moveTo(point)
+                else:
+                    path.lineTo(point)
+        path.closeSubpath()
+        path.addEllipse(center, r_hole, r_hole)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        pen = QPen(color, 1.25)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawPath(path)
 
     def _paint_icon(self, painter, index, center, color):
         x, y = center.x(), center.y()
@@ -134,14 +224,34 @@ class MainView(QWidget):
     def _paint_body(self, painter, rect):
         area = QRectF(rect.left() + RAIL_W, rect.top() + 120,
                       rect.width() - RAIL_W, rect.height() - 120)
-        center = area.center()
+        value = self._switch_value
+        if value is None:
+            self._paint_body_content(painter, area, 0.0, 1.0)
+            return
+
+        painter.save()
+        painter.setClipRect(area)
+        if value <= 1.0:
+            t = 1.0 - (1.0 - value) ** 3
+            self._paint_body_content(painter, area, -SWITCH_SHIFT * t, 1.0 - t)
+        else:
+            t = 1.0 - (1.0 - (value - 1.0)) ** 3
+            self._paint_body_content(painter, area, SWITCH_SHIFT * (1.0 - t), t)
+        painter.restore()
+
+    def _paint_body_content(self, painter, area, dx, alpha):
+        """绘制当前页面占位内容；dx 为切换位移，alpha 为切换透明度。"""
+        if alpha <= 0.0:
+            return
+        painter.setOpacity(painter.opacity() * alpha)
+        center = area.center() + QPointF(dx, 0)
 
         font = QFont()
         font.setFamilies([theme.FONT_UI, "Microsoft YaHei"])
         font.setPixelSize(15)
         painter.setFont(font)
         painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QRectF(area.left(), center.y() - 26, area.width(), 24),
+        painter.drawText(QRectF(area.left() + dx, center.y() - 26, area.width(), 24),
                          Qt.AlignmentFlag.AlignCenter, tr("main_view.placeholder_title"))
 
         small = QFont()
@@ -149,9 +259,75 @@ class MainView(QWidget):
         small.setPixelSize(12)
         painter.setFont(small)
         painter.setPen(QColor(93, 99, 109))
-        painter.drawText(QRectF(area.left(), center.y() + 2, area.width(), 22),
+        painter.drawText(QRectF(area.left() + dx, center.y() + 2, area.width(), 22),
                          Qt.AlignmentFlag.AlignCenter, tr("main_view.placeholder_desc"))
 
         painter.setPen(QPen(QColor(theme.ACCENT), 1.2))
         half = 22
-        painter.drawLine(QPointF(center.x() - half, center.y() - 52), QPointF(center.x() + half, center.y() - 52))
+        painter.drawLine(QPointF(center.x() - half, center.y() - 52),
+                         QPointF(center.x() + half, center.y() - 52))
+
+    def _switch_to(self, index):
+        """切换左栏导航对应的页面：只做内容区左滑过渡，内容暂为占位。"""
+        if index == self._active or index < 0 or index >= NAV_COUNT:
+            return
+        self._active = index
+        if self._switch_anim is not None:
+            self._switch_anim.stop()
+            self._switch_anim = None
+
+        anim = QVariantAnimation(self)
+        anim.setStartValue(0.0)
+        anim.setEndValue(2.0)
+        anim.setDuration(SWITCH_MS * 2)
+        anim.setEasingCurve(QEasingCurve.Type.Linear)
+        anim.valueChanged.connect(self._on_switch_value)
+        anim.finished.connect(self._finish_switch)
+        self._switch_anim = anim
+        self._switch_value = 0.0
+        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        self.update()
+
+    def _on_switch_value(self, value):
+        self._switch_value = float(value)
+        self.update()
+
+    def _finish_switch(self):
+        self._switch_anim = None
+        self._switch_value = None
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        nav = self._nav_at(pos)
+        hover = self._settings_rect().contains(pos)
+        if nav != self._hover_nav or hover != self._hover_settings:
+            self._hover_nav = nav
+            self._hover_settings = hover
+            interactive = hover or (nav >= 0 and nav != self._active)
+            self.setCursor(Qt.CursorShape.PointingHandCursor if interactive
+                           else Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_settings or self._hover_nav != -1:
+            self._hover_settings = False
+            self._hover_nav = -1
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            if self._settings_rect().contains(pos):
+                self.settings_requested.emit()
+                event.accept()
+                return
+            nav = self._nav_at(pos)
+            if nav >= 0:
+                self._switch_to(nav)
+                event.accept()
+                return
+        super().mousePressEvent(event)

@@ -1,0 +1,346 @@
+"""
+widgets
+设置页与关于页共用的小控件：行按钮（选项/操作）与文字链接按钮。
+
+Copyright (c) 2026 Lucrisect · github.com/Lucrisect
+"""
+
+from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QPointF, QRectF,
+                            Qt, QVariantAnimation, Signal)
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtWidgets import QWidget
+
+from src.ui import theme
+
+
+def ui_font(size, weight=QFont.Weight.Normal, spacing=0.0):
+    """界面统一字体：字号、字重与字距。"""
+    font = QFont()
+    font.setFamilies([theme.FONT_UI, "Microsoft YaHei", "Segoe UI"])
+    font.setPixelSize(size)
+    font.setWeight(weight)
+    if spacing:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, spacing)
+    return font
+
+
+_font = ui_font
+
+
+class RowButton(QWidget):
+    """圆角行按钮：可作语言选项（带选中点）、带箭头的入口或强调操作按钮。"""
+
+    clicked = Signal()
+
+    def __init__(self, text="", parent=None, *, arrow=False, check=False,
+                 accent=False, center=False):
+        super().__init__(parent)
+        self._text = text
+        self._arrow = arrow
+        self._check = check
+        self._accent = accent
+        self._center = center
+        self._selected = False
+        self._hover = False
+        self._pressed = False
+        self.setFixedHeight(46)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def setText(self, text):
+        self._text = text
+        self.update()
+
+    def setSelected(self, selected):
+        self._selected = bool(selected)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._pressed = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        else:
+            event.ignore()
+
+    def mouseReleaseEvent(self, event):
+        was_pressed = self._pressed
+        self._pressed = False
+        self.update()
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton:
+            if QRectF(self.rect()).contains(event.position()):
+                self.clicked.emit()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        enabled = self.isEnabled()
+
+        if not enabled:
+            border = QColor(theme.EDGE)
+            fill = QColor(255, 255, 255, 4)
+            text_color = QColor(theme.TEXT_DIM)
+        elif self._accent:
+            border = QColor(theme.ACCENT_HI if self._hover else theme.ACCENT)
+            fill = QColor(198, 112, 58, 26 if self._hover or self._pressed else 12)
+            text_color = QColor(theme.ACCENT_HI)
+        elif self._selected or self._hover:
+            border = QColor(theme.ACCENT_HI if self._hover else theme.ACCENT)
+            fill = QColor(255, 255, 255, 10 if self._hover else 6)
+            text_color = QColor(theme.ACCENT_HI if self._hover else theme.TEXT)
+        else:
+            border = QColor(theme.EDGE_HI)
+            fill = QColor(255, 255, 255, 4)
+            text_color = QColor(theme.TEXT)
+
+        painter.setPen(QPen(border, 1))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, 10, 10)
+
+        font = _font(13, QFont.Weight.Medium)
+        painter.setFont(font)
+        painter.setPen(text_color)
+        right_pad = 44 if (self._check or self._arrow) else 18
+        if self._center:
+            flags = Qt.AlignmentFlag.AlignCenter
+            text_rect = QRectF(rect)
+        else:
+            flags = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+            text_rect = QRectF(rect.adjusted(18, 0, -right_pad, 0))
+        painter.drawText(text_rect, flags, self._text)
+
+        mid_y = rect.center().y()
+        if self._check:
+            cx = rect.right() - 24
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(theme.ACCENT_HI if self._selected else theme.TEXT_DIM), 1.2))
+            painter.drawEllipse(QPointF(cx, mid_y), 6.5, 6.5)
+            if self._selected:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(theme.ACCENT_HI))
+                painter.drawEllipse(QPointF(cx, mid_y), 3.0, 3.0)
+        elif self._arrow:
+            cx = rect.right() - 24
+            color = QColor(theme.ACCENT_HI if self._hover else theme.TEXT_DIM)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            pen = QPen(color, 1.4)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx - 3, mid_y - 5), QPointF(cx + 2, mid_y))
+            painter.drawLine(QPointF(cx + 2, mid_y), QPointF(cx - 3, mid_y + 5))
+
+
+class SegmentedControl(QWidget):
+    """分段选择控件：等宽分段，选中段带强调色滑块，适合 2–4 个互斥选项。"""
+
+    changed = Signal(str)
+    SLIDE_MS = 180
+    PAD = 4
+
+    def __init__(self, options, parent=None):
+        super().__init__(parent)
+        self._options = list(options)  # [(key, text), ...]
+        self._current = self._options[0][0] if self._options else ""
+        self._hover = -1
+        self._pos = 0.0
+        self._anim = None
+        self.setFixedHeight(46)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def current(self):
+        return self._current
+
+    def setOptions(self, options):
+        """更新每段文案（如语言切换后），保留当前选中项与滑块位置。"""
+        self._options = list(options)
+        if self._index_of(self._current) < 0 and self._options:
+            self._current = self._options[0][0]
+            self._pos = 0.0
+        self.update()
+
+    def setCurrent(self, key, animate=False):
+        index = self._index_of(key)
+        if index < 0:
+            return
+        changed = key != self._current
+        if not changed and not animate:
+            return
+        self._current = key
+        target = float(index)
+        self._stop_slide()
+        if animate and changed and self.isVisible():
+            anim = QVariantAnimation(self)
+            anim.setStartValue(self._pos)
+            anim.setEndValue(target)
+            anim.setDuration(self.SLIDE_MS)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.valueChanged.connect(self._on_slide)
+            anim.finished.connect(self._finish_slide)
+            self._anim = anim
+            anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        else:
+            self._pos = target
+        self.update()
+
+    def _index_of(self, key):
+        for index, (option_key, _) in enumerate(self._options):
+            if option_key == key:
+                return index
+        return -1
+
+    def _on_slide(self, value):
+        self._pos = float(value)
+        self.update()
+
+    def _finish_slide(self):
+        self._anim = None
+
+    def _stop_slide(self):
+        if self._anim is not None:
+            anim = self._anim
+            self._anim = None
+            anim.stop()
+
+    def _segment_rect(self, index):
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        inner = rect.adjusted(self.PAD, self.PAD, -self.PAD, -self.PAD)
+        count = max(1, len(self._options))
+        width = inner.width() / count
+        return QRectF(inner.left() + index * width, inner.top(), width, inner.height())
+
+    def mouseMoveEvent(self, event):
+        hover = -1
+        for index in range(len(self._options)):
+            if self._segment_rect(index).contains(event.position()):
+                hover = index
+                break
+        if hover != self._hover:
+            self._hover = hover
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover != -1:
+            self._hover = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        for index, (key, _) in enumerate(self._options):
+            if self._segment_rect(index).contains(event.position()):
+                if key != self._current:
+                    self.setCurrent(key, animate=True)
+                    self.changed.emit(key)
+                break
+        event.accept()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(theme.EDGE_HI), 1))
+        painter.setBrush(QColor(255, 255, 255, 4))
+        painter.drawRoundedRect(rect, 11, 11)
+        if not self._options:
+            return
+
+        first = self._segment_rect(0)
+        indicator = QRectF(first.left() + self._pos * first.width(),
+                           first.top(), first.width(), first.height())
+        painter.setPen(QPen(QColor(theme.ACCENT), 1))
+        painter.setBrush(QColor(198, 112, 58, 26))
+        painter.drawRoundedRect(indicator.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+        active_font = ui_font(13, QFont.Weight.DemiBold)
+        normal_font = ui_font(13, QFont.Weight.Medium)
+        for index, (key, text) in enumerate(self._options):
+            box = self._segment_rect(index)
+            active = key == self._current
+            hover = index == self._hover and not active
+            if hover:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 6))
+                painter.drawRoundedRect(box.adjusted(2, 2, -2, -2), 8, 8)
+            painter.setFont(active_font if active else normal_font)
+            painter.setPen(QColor(theme.ACCENT_HI if active else
+                                  (theme.TEXT if hover else theme.TEXT_DIM)))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+
+
+class LinkButton(QWidget):
+    """文字链接按钮：悬停变色并加下划线。"""
+
+    clicked = Signal()
+
+    def __init__(self, text="", parent=None, *, muted=False, size=13,
+                 weight=QFont.Weight.Medium):
+        super().__init__(parent)
+        self._muted = muted
+        self._hover = False
+        self._pressed = False
+        self._font = _font(size, weight)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(size + 14)
+        self._text = ""
+        self.setText(text)
+
+    def setText(self, text):
+        self._text = text
+        metrics = QFontMetrics(self._font)
+        self.setFixedWidth(metrics.horizontalAdvance(text) + 8)
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._pressed = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+        else:
+            event.ignore()
+
+    def mouseReleaseEvent(self, event):
+        was_pressed = self._pressed
+        self._pressed = False
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton:
+            if QRectF(self.rect()).contains(event.position()):
+                self.clicked.emit()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        font = QFont(self._font)
+        font.setUnderline(self._hover)
+        painter.setFont(font)
+        if self._hover:
+            color = QColor(theme.ACCENT_HI)
+        elif self._muted:
+            color = QColor(theme.TEXT_DIM)
+        else:
+            color = QColor(theme.ACCENT)
+        painter.setPen(color)
+        painter.drawText(QRectF(self.rect()),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                         self._text)
