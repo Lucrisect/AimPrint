@@ -23,20 +23,14 @@ TITLE_IN = (1.72, 2.18)
 AUTH_IN = (2.10, 2.50)
 SCAN_START = 2.24
 SCAN_PERIOD = 2.9
-# 点击授权后：文字收拢淡出，左右箭头朝各自指向的方向相对飞出，
-# 身后拖出进度条的两半，在中心汇合成一整条；进度走满停留一瞬，
-# 再把镜头交给窗口前推过渡。
+# 点击授权后：文字收拢淡出，左右箭头朝各自指向的方向相对飞出、溶掉，
+# 箭头散尽的瞬间即把镜头交给窗口前推过渡，不再变出进度条。
 MORPH_FLY_START = 0.05
 MORPH_FLY_DUR = 0.30
-# 箭头飞到中心前就开始收窄淡出；淡出到 60% 时进度条起跑，两者短暂重叠。
+# 箭头飞到中心前就开始收窄淡出，到尾段正好散尽。
 MORPH_FADE_START = 0.70   # 以飞行进度 fly_k 计
-ARROW_FADE_DONE = 0.60    # 箭头已消失 60% 的时刻进度开始
 MORPH_FLY_END = MORPH_FLY_START + MORPH_FLY_DUR
-MORPH_PROGRESS_START = MORPH_FLY_START + (
-    MORPH_FADE_START + (1.0 - MORPH_FADE_START) * ARROW_FADE_DONE) * MORPH_FLY_DUR
-PROGRESS_DUR = 1.05
-PROGRESS_HOLD = 0.12
-GRANT_DUR = MORPH_PROGRESS_START + PROGRESS_DUR + PROGRESS_HOLD
+GRANT_DUR = MORPH_FLY_END
 STEP = 0.016
 
 FOCAL = 3.6
@@ -327,9 +321,7 @@ class SplashView(QWidget):
         self._caption_font = self._make_font(10, 7.0, QFont.Weight.Medium)
         self._auth_font = self._make_font(14, 2.5, QFont.Weight.Medium)
         self._foot_font = self._make_font(11, 0.5, QFont.Weight.Normal)
-        self._progress_font = self._make_font(10, 0.4, QFont.Weight.Medium)
         self._auth_metrics = QFontMetrics(self._auth_font)
-        self._progress_metrics = QFontMetrics(self._progress_font)
 
         # 文案只在初始化取一次：授权行要按实际字宽排版，逐字入场要按字数排相位，
         # 每帧查一次表既没必要，也让布局代码读起来更绕。
@@ -371,7 +363,6 @@ class SplashView(QWidget):
         for font, text in ((self._title_font, self._text_title),
                            (self._caption_font, "A I M P R I N T"),
                            (self._auth_font, f">>> {self._text_enter} <<<"),
-                           (self._progress_font, "100%"),
                            (self._foot_font, self._text_offline + " © 2026 Lucrisect")):
             painter.setFont(font)
             painter.drawText(QPointF(4, 40), text)
@@ -972,16 +963,8 @@ class SplashView(QWidget):
                              QPointF(box.right() - 8, box.bottom() + 2))
 
     def _paint_grant(self, painter, box):
-        """点击授权后的按钮形态变化：箭头拉出空心槽，淡出中进度起跑。"""
-        t = self._grant_t
-        if t >= MORPH_FLY_END:
-            self._paint_progress(painter, box, t - MORPH_PROGRESS_START)
-        elif t >= MORPH_PROGRESS_START:
-            # 重叠段：进度先画在底槽上，尚未散尽的箭头压在最上层。
-            self._paint_progress(painter, box, t - MORPH_PROGRESS_START)
-            self._paint_auth_morph(painter, box, t, draw_track=False)
-        else:
-            self._paint_auth_morph(painter, box, t)
+        """点击授权后的按钮形态变化：箭头拉出后散尽，不再变出进度条。"""
+        self._paint_auth_morph(painter, box, self._grant_t)
 
     def _draw_arrow_run(self, painter, x, baseline, text, color):
         """按与闲置态相同的字距画一组箭头（与 _paint_arrow_run 的步进一致）。"""
@@ -993,13 +976,9 @@ class SplashView(QWidget):
             painter.drawText(QPointF(x, baseline), ch)
             x += metrics.horizontalAdvance(ch) + spacing
 
-    def _paint_auth_morph(self, painter, box, t, draw_track=True):
-        """按钮 → 进度条的变形（t 为点击后经过的秒数）。
-
-        文字闪一下后压扁淡出；左右箭头朝各自指向的方向相对飞出
-        （左组向右、右组向左），箭头尖端像刻刀一样在身后拉出空心槽的
-        两半，到中心时正好接上成完整底槽；箭头溶掉，随后进度在槽里填充。
-        条内不出现任何高亮——亮色只留给进度本身。
+    def _paint_auth_morph(self, painter, box, t):
+        """按钮的退场：文字闪一下后压扁淡出，左右箭头朝各自指向的方向相对飞出，
+        临近中心时收窄溶掉。整段只做减法，不留下任何进度条残影。
         """
         center = box.center()
         metrics = self._auth_metrics
@@ -1008,8 +987,7 @@ class SplashView(QWidget):
         mid_w = metrics.horizontalAdvance(mid)
         side_w = self._arrow_width(3)
         gap = 13.0
-        track, _pct = self._progress_layout(box)
-        bar_y = track.center().y()
+        bar_y = center.y()
 
         # 1. 文字：白热闪一下，再横向压扁、淡出，像被抽走。
         melt = _smooth(_clamp(t / 0.15))
@@ -1041,25 +1019,7 @@ class SplashView(QWidget):
         fly_k = _clamp((t - MORPH_FLY_START) / MORPH_FLY_DUR)
         left_x, right_x = arrow_xs(fly_k)
 
-        # 3. 空心槽：箭头尖端扫过的范围才露出槽体，裁切边正好压在箭头下面。
-        #    两半在中心线上对齐拼接，不需要额外补一块。
-        if draw_track and fly_k > 0.0:
-            left_tip = left_x + side_w
-            right_tip = right_x
-            if left_tip - track.left() > 0.5:
-                painter.save()
-                painter.setClipRect(QRectF(track.left(), track.top() - 1.0,
-                                          left_tip - track.left(), track.height() + 2.0))
-                self._paint_track(painter, track)
-                painter.restore()
-            if track.right() - right_tip > 0.5:
-                painter.save()
-                painter.setClipRect(QRectF(right_tip, track.top() - 1.0,
-                                          track.right() - right_tip, track.height() + 2.0))
-                self._paint_track(painter, track)
-                painter.restore()
-
-        # 4. 箭头本体：铜橙、带两层递减残影；临近中心时缩窄到 80% 并渐隐。
+        # 3. 箭头本体：铜橙、带两层递减残影；临近中心时缩窄到 80% 并渐隐。
         arrive = _clamp((fly_k - MORPH_FADE_START) / (1.0 - MORPH_FADE_START))
         arrow_alpha = int(255 * (1.0 - arrive))
         if arrow_alpha > 0:
@@ -1094,63 +1054,6 @@ class SplashView(QWidget):
             self._draw_arrow_run(painter, l_off, 0.0, ">>>", col)
             self._draw_arrow_run(painter, r_off, 0.0, "<<<", col)
             painter.restore()
-
-    def _paint_track(self, painter, track):
-        """空心进度槽：一格暗底 + 一圈极细的中性描边（不抢进度的亮色）。"""
-        radius = track.height() / 2.0
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 10))
-        painter.drawRoundedRect(track, radius, radius)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
-        painter.drawRoundedRect(track.adjusted(0.5, 0.5, -0.5, -0.5),
-                                radius - 0.5, radius - 0.5)
-
-    def _progress_layout(self, box):
-        """进度条宽度与闲置态整行按钮同宽（两侧箭头外沿对齐条的两端），
-        百分比居中放在条的下方。"""
-        side_w = self._arrow_width(3)
-        mid_w = self._auth_metrics.horizontalAdvance(self._text_enter)
-        track_w, track_h = mid_w + 2 * 13.0 + 2 * side_w, 5.0
-        cx = box.center().x()
-        cy = box.center().y()
-        track = QRectF(cx - track_w / 2.0, cy - track_h / 2.0, track_w, track_h)
-        pct = QRectF(cx - 40.0, track.bottom() + 7.0, 80.0, 16.0)
-        return track, pct
-
-    def _paint_progress(self, painter, box, local_t):
-        appear = _clamp(local_t / 0.14)
-        raw = _clamp(local_t / PROGRESS_DUR)
-        value = _smooth(raw)
-        track, pct_rect = self._progress_layout(box)
-
-        # 空心底槽
-        self._paint_track(painter, track)
-
-        # 已填充部分：从左到右的铜橙渐变
-        fill_w = track.width() * value
-        if fill_w > 0.1:
-            fill = QRectF(track.left(), track.top(), fill_w, track.height())
-            gradient = QLinearGradient(track.left(), 0, track.right(), 0)
-            gradient.setColorAt(0.0, QColor(176, 99, 52, int(255 * appear)))
-            gradient.setColorAt(1.0, QColor(236, 178, 122, int(255 * appear)))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(gradient)
-            painter.drawRoundedRect(fill, track.height() / 2.0, track.height() / 2.0)
-
-            # 头部柔光，让前进的端点有一点温度
-            head = QPointF(track.left() + fill_w, track.center().y())
-            glow = QRadialGradient(head, 13.0)
-            glow.setColorAt(0.0, QColor(255, 226, 196, int(140 * appear)))
-            glow.setColorAt(0.5, QColor(236, 172, 116, int(56 * appear)))
-            glow.setColorAt(1.0, QColor(236, 172, 116, 0))
-            painter.setBrush(glow)
-            painter.drawEllipse(head, 13.0, 13.0)
-
-        painter.setFont(self._progress_font)
-        painter.setPen(QColor(156, 142, 126, int(220 * appear)))
-        text = f"{int(round(value * 100))}%"
-        painter.drawText(pct_rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def _paint_footer(self, painter, rect, progress):
         alpha = int(150 * progress)

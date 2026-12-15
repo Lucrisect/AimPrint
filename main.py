@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from src.core import i18n, paths, settings, updater
 from src.ui.about_view import AboutView
+from src.ui.boot_view import BootView
 from src.ui.frame import PUSH_DURATION, ShellWindow
 from src.ui.main_view import MainView
 from src.ui.settings_view import SettingsView
@@ -30,19 +31,26 @@ def main():
 
     window = ShellWindow()
     splash = SplashView()
+    boot = BootView()
     main_view = MainView()
     settings_view = SettingsView()
     about_view = AboutView()
     update_view = UpdateView()
     window.stack.addWidget(splash)
+    window.stack.addWidget(boot)
     window.stack.addWidget(main_view)
     window.stack.addWidget(settings_view)
     window.stack.addWidget(about_view)
     window.stack.addWidget(update_view)
 
+    def enter_boot():
+        # 启动动画之后先过一段开机自检，同样用镜头前推过渡接上
+        window.push_page(boot, splash.paint_push)
+        QTimer.singleShot(int(PUSH_DURATION * 0.38), boot.start)
+
     def enter_main():
         # 主界面晚一拍入场：叠加层开始让开时它正在落位，而不是先摆好等揭幕
-        window.push_page(main_view, splash.paint_push)
+        window.push_page(main_view, boot.paint_push)
         QTimer.singleShot(int(PUSH_DURATION * 0.38), main_view.start)
 
     def open_main():
@@ -70,6 +78,7 @@ def main():
 
     def apply_language(lang):
         splash.refresh_texts()
+        boot.refresh_texts()
         main_view.update()
         settings_view.retranslate()
         about_view.retranslate()
@@ -82,7 +91,8 @@ def main():
         elif source is about_view and key == "general":
             open_settings(back=True)
 
-    splash.granted.connect(enter_main)
+    splash.granted.connect(enter_boot)
+    boot.finished.connect(enter_main)
     main_view.settings_requested.connect(open_settings)
     settings_view.back_requested.connect(open_main)
     about_view.back_requested.connect(open_main)
