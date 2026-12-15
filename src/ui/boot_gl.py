@@ -3,9 +3,10 @@ boot_gl
 开机自检页的 GPU 版：构图、时间轴与交互沿用软件版，只把渲染交给 OpenGL。
 
 圆盘、浮板与枪械按同一台相机摆进世界空间：侧壁与厚度是真几何，盘面与浮板正面
-是软件版烤出来的纹理，透视由投影矩阵给出。相机公式、进度曲线、文案与警示带全部
-复用 boot_view，避免两份实现慢慢走样；底部警示带、页眉页脚与跳过提示仍是平面元素，
-用 QPainter 压在 GL 帧上。
+是软件版烤出来的纹理。背景、警示带、页眉页脚与枪底座也都在场景里：背景是一块全屏
+四边形，涡流、雾团、网格与暗角全由片元着色器的 value noise 生成；其余平面元素先在
+软件版里烤成带透明通道的贴图，再贴到同一台相机下的四边形上，随视角一起倾斜。
+整页只剩窗口四角的圆角遮罩还走 QPainter。
 
 GL 上下文或着色器不可用时抛 BootGLError，由调用方回退到软件版 BootView。
 
@@ -17,17 +18,18 @@ from array import array
 
 from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QGuiApplication, QImage, QMatrix4x4, QOffscreenSurface,
-                           QOpenGLContext, QPainter, QPainterPath, QSurfaceFormat,
-                           QVector2D, QVector3D, QVector4D)
+                           QOpenGLContext, QPainter, QPainterPath, QPen, QPolygonF,
+                           QSurfaceFormat, QVector2D, QVector3D)
 from PySide6.QtOpenGL import (QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram,
                               QOpenGLTexture, QOpenGLVertexArrayObject)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from src.ui import theme
-from src.ui.boot_view import (BG_IN, CAM_DIST, CAM_FOCAL, DISC_IN, DISC_R, DISC_SRC,
-                              DISC_T, DURATION, GUN_IN, GUN_X, GUN_Y, GUN_Z,
-                              PANEL_DELAY, PANEL_DUR, PANEL_T, SKIP_TO,
-                              STEP, BootView, _clamp, _ease_out, _smooth)
+from src.ui.boot_view import (BG_IN, CAM_DIST, CAM_FOCAL, CAM_PITCH_SET, CAM_YAW_SET,
+                              DISC_IN, DISC_R, DISC_SRC, DISC_T, DURATION, DIST, FOCAL,
+                              GUN_IN, GUN_SCALE, GUN_X, GUN_Y, GUN_Z, MARGIN, PANEL_DELAY,
+                              PANEL_DUR, PANEL_T, SKIP_TO, STEP, BootView, _clamp, _ease_out,
+                              _smooth)
 
 # 这台机器上 QOpenGLFunctions 不导出 GL 枚举，直接写数值，省掉一层依赖。
 GL_COLOR_BUFFER_BIT = 0x4000
@@ -40,10 +42,21 @@ GL_SRC_ALPHA = 0x0302
 GL_ONE_MINUS_SRC_ALPHA = 0x0303
 GL_TRIANGLES = 0x0004
 GL_LINES = 0x0001
+GL_POINTS = 0x0000
 GL_FLOAT = 0x1406
 
 LIT_STRIDE = 3           # 位置 3
 TEX_STRIDE = 5           # 位置 3 + 纹理坐标 2
+
+# 枪在软版里走的是它自己的一套透视（FOCAL/DIST 把米压到屏幕上），
+# 换到世界空间只要把这段放大比折算成一个常数即可。
+GUN_WORLD = GUN_SCALE * FOCAL / DIST
+
+# 页眉页脚挂的平面比盘面略远：z 越大，入场运镜时跟着相机摆的幅度越大。
+# 调到 0 附近就几乎与盘面同深，观感最稳；调大能看出层次，但文字会更斜。
+CHROME_Z = 34.0
+HAZARD_PERIOD = 28.0     # 警示带纹理一格 28px：两条 14px 斜条
+HAZARD_SPEED = 22.0      # 与软件版一致的横移速度（px/s）
 
 _VS_LIT = """
 #version 330 core
@@ -116,6 +129,120 @@ void main() {
     float f = clamp((v_depth - u_fog_range.x) / max(1.0, u_fog_range.y - u_fog_range.x), 0.0, 1.0);
     c.rgb = mix(c.rgb, u_fog_color, f * u_fog_amount);
     frag_color = c;
+}
+"""
+
+
+_VS_SCREEN = """
+#version 330 core
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"""
+
+# 程序化背景：2~3 个八度的 value noise 做旋涡与雾团，加一层极淡网格与暗角。
+# 不用 raymarching：三次 fbm 采样就够，整屏一帧的代价远低于几何本身。
+_FS_SCREEN = """
+#version 330 core
+in vec2 v_uv;
+uniform vec2 u_cam;        // (相机 yaw, pitch)，背景据此做视差
+uniform vec2 u_res;        // 画面尺寸，扫描线的行距用
+uniform vec2 u_cells;      // 网格格数：画面尺寸 / 56，与软件版同格
+uniform float u_aspect;
+uniform float u_time;
+uniform float u_fade;      // 雾团的淡入，对应软件版 BG_IN
+uniform float u_grid;      // 网格亮度系数，对应软件版那条 exp 衰减曲线
+out vec4 frag_color;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float value_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm2(vec2 p) {
+    float total = 0.0;
+    float amp = 0.62;
+    for (int i = 0; i < 2; i++) {
+        total += amp * value_noise(p);
+        p = p * 2.07 + vec2(11.3, 4.7);
+        amp *= 0.55;
+    }
+    return total;
+}
+
+float fbm3(vec2 p) {
+    float total = 0.0;
+    float amp = 0.58;
+    for (int i = 0; i < 3; i++) {
+        total += amp * value_noise(p);
+        p = p * 2.03 + vec2(13.7, 7.1);
+        amp *= 0.55;
+    }
+    return total;
+}
+
+void main() {
+    vec2 uv = v_uv - 0.5;
+    // 按高度等比：旋涡不会被拉成椭圆
+    vec2 p = uv * vec2(u_aspect, 1.0);
+    // 视差：背景在无穷远，位移比盘面小，但能看出它在跟着相机走
+    vec2 q = p + vec2(-u_cam.x * 0.16, u_cam.y * 0.10);
+
+    float r = length(q) + 0.001;
+    float angle = atan(q.y, q.x);
+    // 旋涡：角度方向加扰动、半径方向拉长，慢慢转；中心那一点渐隐，别留针尖
+    float swirl = fbm3(vec2(angle * 2.4 + r * 5.0 + u_time * 0.05,
+                            r * 4.5 - u_time * 0.08));
+    swirl *= smoothstep(0.02, 0.22, r);
+    // 雾团：中频，团块尺度约百来像素；再叠一层低频做浓淡
+    float cloud = fbm3(q * 5.0 + vec2(swirl * 0.9, -swirl * 0.7)
+                       + vec2(u_time * 0.014, -u_time * 0.020));
+    float haze = fbm2(q * 1.7 + vec2(21.7, 9.3) + u_time * 0.006);
+
+    vec3 deep = vec3(16.0, 6.0, 7.0) / 255.0;
+    vec3 red = vec3(192.0, 57.0, 43.0) / 255.0;
+    vec3 warm = vec3(230.0, 122.0, 92.0) / 255.0;
+
+    vec3 color = deep;
+    // 中段红光：盘心始终是画面最亮的地方
+    float glow = exp(-length(q * vec2(1.0, 1.45)) * 2.2);
+    color += red * glow * 0.13;
+    float fog = smoothstep(0.40, 0.95, cloud * 0.78 + swirl * 0.34);
+    color += red * fog * 0.10;
+    color += warm * pow(fog, 3.0) * 0.04;
+    color += red * smoothstep(0.45, 0.92, haze) * 0.04;
+
+    color = mix(deep, color, u_fade);
+
+    // 网格：56px 一格，亮度交给 u_grid（软版 13/255 × 衰减曲线）
+    vec2 cell = v_uv * u_cells;
+    vec2 edge = abs(fract(cell + 0.5) - 0.5);
+    vec2 aa = max(fwidth(cell), vec2(0.0001));
+    float line = max(1.0 - smoothstep(0.0, aa.x, edge.x),
+                     1.0 - smoothstep(0.0, aa.y, edge.y));
+    color = mix(color, red, line * (13.0 / 255.0) * u_grid);
+
+    float vignette = smoothstep(0.40, 1.02, length(uv * vec2(1.03, 1.0)));
+    color *= 1.0 - 0.66 * vignette;
+    // 扫描线：隔三行压一点，仪表屏的质感
+    color *= 0.96 + 0.04 * sin(v_uv.y * u_res.y * 2.0944);
+
+    frag_color = vec4(color, 1.0);
 }
 """
 
@@ -204,7 +331,8 @@ def _probe():
     if not surface.isValid() or not context.makeCurrent(surface):
         raise BootGLError("离屏 GL 表面不可用")
     try:
-        programs = (_compile(_VS_LIT, _FS_LIT), _compile(_VS_TEX, _FS_TEX))
+        programs = (_compile(_VS_LIT, _FS_LIT), _compile(_VS_TEX, _FS_TEX),
+                    _compile(_VS_SCREEN, _FS_SCREEN))
         for program in programs:
             program.removeAllShaders()
         del programs
@@ -242,20 +370,30 @@ class BootGLView(QOpenGLWidget):
 
         self._program_lit = None
         self._program_tex = None
+        self._program_screen = None
         self._loc_lit = {}
         self._loc_tex = {}
+        self._loc_screen = {}
         self._gl = None
         self._gl_ready = False
         self._gl_broken = False
         self._gl_info = ""
         self._vao_lit = self._vbo_lit = None
         self._vao_tex = self._vbo_tex = None
-        self._texture_backdrop = None
-        self._texture_grid = None
+        self._vao_screen = self._vbo_screen = None
+        self._texture_hazard = None
+        self._texture_gun_base = None
+        self._texture_chrome = {}
         self._texture_panels = []
         self._texture_face = None
         self._texture_white = None
         self._textures_dirty = True
+
+        # 这些四边形在场景里的世界坐标：建尺寸时按稳定机位反解一次，之后跟着相机动
+        self._hazard_quad = []
+        self._hazard_span = 1.0
+        self._chrome_quads = {}
+        self._gun_base_quad = []
 
         self._view = QMatrix4x4()
         self._mvp = QMatrix4x4()
@@ -272,6 +410,7 @@ class BootGLView(QOpenGLWidget):
 
     def refresh_texts(self):
         self._soft.refresh_texts()
+        # 页眉页脚的文字在纹理里，换语言要重烤
         self._textures_dirty = True
         self.update()
 
@@ -376,6 +515,7 @@ class BootGLView(QOpenGLWidget):
             self._soft.resize(self.size())
         # 枪的棱线、浮板正面、底图都在软件版里生成，这里只负责取用
         self._soft._ensure_built()
+        self._build_layers()
         self._textures_dirty = True
 
     # ---------- GL 资源 ----------
@@ -396,6 +536,7 @@ class BootGLView(QOpenGLWidget):
             self._gl_info = self._read_gl_info()
             self._program_lit = _compile(_VS_LIT, _FS_LIT)
             self._program_tex = _compile(_VS_TEX, _FS_TEX)
+            self._program_screen = _compile(_VS_SCREEN, _FS_SCREEN)
             self._loc_lit = self._locations(self._program_lit, (
                 "u_mvp", "u_view", "u_fog_color", "u_fog_range", "u_fog_amount",
                 "u_alpha", "u_light", "u_ambient", "u_diffuse", "u_color",
@@ -403,16 +544,20 @@ class BootGLView(QOpenGLWidget):
             self._loc_tex = self._locations(self._program_tex, (
                 "u_mvp", "u_view", "u_fog_color", "u_fog_range", "u_fog_amount",
                 "u_tint", "u_tex"))
+            self._loc_screen = self._locations(self._program_screen, (
+                "u_cam", "u_res", "u_cells", "u_aspect", "u_time", "u_fade", "u_grid"))
             self._vao_lit, self._vbo_lit = self._make_layout(
                 self._program_lit, ((0, 3, 0),), LIT_STRIDE)
             self._vao_tex, self._vbo_tex = self._make_layout(
                 self._program_tex, ((0, 3, 0), (1, 2, 12)), TEX_STRIDE)
+            self._vao_screen, self._vbo_screen = self._make_layout(
+                self._program_screen, ((0, 2, 0),), 2)
 
             self._program_lit.bind()
             self._program_lit.setUniformValue(self._loc_lit["u_light"],
                                               QVector3D(-0.35, 0.45, -0.82))
-            self._program_lit.setUniformValue(self._loc_lit["u_ambient"], 0.58)
-            self._program_lit.setUniformValue(self._loc_lit["u_diffuse"], 0.52)
+            self._set_float(self._loc_lit["u_ambient"], 0.58)
+            self._set_float(self._loc_lit["u_diffuse"], 0.52)
             self._program_lit.release()
             self._program_tex.bind()
             self._program_tex.setUniformValue(self._loc_tex["u_tex"], 0)
@@ -473,26 +618,31 @@ class BootGLView(QOpenGLWidget):
         vao.release()
         return vao, vbo
 
-    def _make_texture(self, image):
+    def _make_texture(self, image, wrap=QOpenGLTexture.WrapMode.ClampToEdge):
         texture = QOpenGLTexture(image, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
         texture.setMinificationFilter(QOpenGLTexture.Filter.Linear)
         texture.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
-        texture.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+        texture.setWrapMode(wrap)
         return texture
 
     def _ensure_textures(self):
-        """底图与浮板正面是静态的，只在尺寸变化时重建；盘面逐帧刷新。"""
+        """贴图只在尺寸或语言变化时重建：警示带、页眉页脚与枪底座一次烤好复用。"""
         if not self._textures_dirty or not self._gl_ready:
             return
         self._textures_dirty = False
-        if self._texture_backdrop is not None:
-            self._texture_backdrop.destroy()
-        if self._texture_grid is not None:
-            self._texture_grid.destroy()
+        if self._texture_hazard is not None:
+            self._texture_hazard.destroy()
+        if self._texture_gun_base is not None:
+            self._texture_gun_base.destroy()
+        for texture in self._texture_chrome.values():
+            texture.destroy()
         for texture in self._texture_panels:
             texture.destroy()
-        self._texture_backdrop = self._make_texture(self._backdrop_image())
-        self._texture_grid = self._make_texture(self._grid_image())
+        # 警示带靠 u 越界滚动，必须 Repeat，否则条纹到边上就截断
+        self._texture_hazard = self._make_texture(
+            self._hazard_image(), QOpenGLTexture.WrapMode.Repeat)
+        self._texture_gun_base = self._gun_base_image()
+        self._texture_chrome = self._chrome_images()
         self._texture_panels = [self._make_texture(self._panel_face_image(face))
                                 for face in self._soft._panel_faces]
         if self._texture_white is None:
@@ -533,28 +683,120 @@ class BootGLView(QOpenGLWidget):
         """浮板正面：板身本身就是近黑色（20,10,11），不再依赖半透明叠加。"""
         return self._opaque_canvas(pixmap, QColor(20, 10, 11, 255))
 
-    def _backdrop_image(self):
-        """底图直接沿用软件版烤好的那张，网格另外走一层，方便按时间调暗。"""
-        pixmap = self._soft._backdrop
-        image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
-        return image
+    def _hazard_image(self):
+        """警示带纹理：红黑斜条，横向一格 28px 可平铺，上下各压一条暗边线。
 
-    def _grid_image(self):
-        """网格单独烤一张透明底图：颜色照抄软件版，亮度交给 tint 的 alpha 逐帧控制。"""
-        pixmap = self._soft._backdrop
-        image = QImage(pixmap.size(), QImage.Format.Format_RGBA8888)
-        image.fill(Qt.GlobalColor.transparent)
-        dpr = max(1.0, pixmap.devicePixelRatio())
+        软件版是在屏幕上逐帧画多边形；这里烤一张能滚动的周期图，横向循环交给
+        Repeat 采样，条纹随 UV 偏移自己走。
+        """
+        scale = 2.0
+        width = HAZARD_PERIOD
+        height = 18.0
+        image = QImage(int(width * scale), int(height * scale),
+                       QImage.Format.Format_RGBA8888)
+        image.fill(QColor(12, 4, 5, 240))
         painter = QPainter(image)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        painter.setPen(QColor(192, 57, 43, 255))
-        step = int(56 * dpr)
-        for x in range(step, image.width(), step):
-            painter.drawLine(x, 0, x, image.height())
-        for y in range(step, image.height(), step):
-            painter.drawLine(0, y, image.width(), y)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.scale(scale, scale)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(122, 29, 20, 190))
+        stripe = 14.0
+        shear = height * 0.55
+        # 周期的前后各多画一条，接缝处才是连续的斜条
+        x = -width
+        while x < width * 2:
+            painter.drawPolygon(QPolygonF([
+                QPointF(x, 0.0),
+                QPointF(x + stripe, 0.0),
+                QPointF(x + stripe - shear, height),
+                QPointF(x - shear, height)]))
+            x += width
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(74, 23, 18, 235), 1.0))
+        painter.drawLine(QPointF(0.0, 0.5), QPointF(width, 0.5))
+        painter.drawLine(QPointF(0.0, height - 0.5), QPointF(width, height - 0.5))
         painter.end()
         return image
+
+    @staticmethod
+    def _bake_layer(rect, paint, scale=2.0):
+        """把一块平面元素烤成带透明通道的贴图：内容照软版那套窗口坐标画。
+
+        画布先填全透明黑，透明像素的 RGB 天然是 0，缩小时不会把白混进文字边缘。
+        """
+        image = QImage(max(1, int(round(rect.width() * scale))),
+                       max(1, int(round(rect.height() * scale))),
+                       QImage.Format.Format_RGBA8888)
+        image.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.scale(scale, scale)
+        painter.translate(-rect.left(), -rect.top())
+        paint(painter)
+        painter.end()
+        return image
+
+    def _chrome_rects(self):
+        """页眉、页脚、版本与跳过提示各自占的窗口矩形。
+
+        四块的 x/y 范围必须互不重叠：烤图时会把落进这块矩形里的内容一起烤进去，
+        重叠就会让同一行字出现在两张纹理里，贴上去就成重影。
+        """
+        width = float(self.width())
+        height = float(self.height())
+        return {
+            "header": QRectF(0.0, 0.0, width, 78.0),
+            "footer": QRectF(0.0, height - 40.0, 360.0, 26.0),
+            "version": QRectF(width - 220.0, height - 40.0, 220.0, 26.0),
+            "hint": QRectF(360.0, height - 50.0, width - 620.0, 26.0),
+        }
+
+    def _chrome_images(self):
+        """页眉、页脚、版本号与跳过提示：都借软件版的 _paint_chrome 烤一次。
+
+        取 t=2.0 烤图：此时页眉页脚已完全淡入、跳过提示正在最亮的时段，
+        逐帧的淡入淡出改成乘在 tint 的 alpha 上。
+        """
+        window = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        textures = {}
+        for key, rect in self._chrome_rects().items():
+            image = self._bake_layer(
+                rect, lambda painter: self._soft._paint_chrome(painter, window, 2.0, 1.0))
+            textures[key] = self._make_texture(image)
+        return textures
+
+    def _gun_base_image(self):
+        """枪的底座：椭圆环、刻度与漂浮微粒烤成一张贴图，挂到枪所在的平面上。"""
+        anchor_x, anchor_y = self._gun_base_anchor()
+        rect = QRectF(anchor_x - 184.0, anchor_y - 34.0, 368.0, 68.0)
+
+        def paint(painter):
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QColor(192, 57, 43, 90))
+            painter.drawEllipse(QPointF(anchor_x, anchor_y), 172.0, 24.0)
+            painter.setPen(QColor(228, 87, 63, 52))
+            for index in range(24):
+                angle = index * math.tau / 24.0
+                inner = 158.0 + (10.0 if index % 3 == 0 else 5.0)
+                painter.drawLine(
+                    QPointF(anchor_x + math.cos(angle) * inner,
+                            anchor_y + math.sin(angle) * inner * 0.14),
+                    QPointF(anchor_x + math.cos(angle) * 176.0,
+                            anchor_y + math.sin(angle) * 176.0 * 0.14))
+            painter.setPen(Qt.PenStyle.NoPen)
+            # 微粒的位置固定、明暗来自正弦相位：这里取一个固定时刻烤死，
+            # 贴图本身在场景里，随相机走位
+            for ox, oy, phase, speed, size in self._soft._specks:
+                lift = math.sin(2.0 * speed + phase) * 4.0
+                painter.setBrush(QColor(232, 138, 102, int(
+                    255 * 0.5 * (0.18 + 0.42 * (0.5 + 0.5 * math.sin(
+                        2.0 * speed + phase))))))
+                painter.drawEllipse(QPointF(anchor_x + ox, anchor_y + oy + lift),
+                                    size, size)
+
+        return self._make_texture(self._bake_layer(rect, paint))
 
     def _face_texture(self, pixmap):
         """盘面纹理逐帧换内容：只覆写像素，不重建纹理对象。"""
@@ -587,23 +829,44 @@ class BootGLView(QOpenGLWidget):
         except RuntimeError:
             return
         try:
-            for name in ("_texture_backdrop", "_texture_grid",
-                         "_texture_face", "_texture_white"):
-                texture = getattr(self, name)
+            for name in ("_texture_face", "_texture_white",
+                         "_texture_hazard", "_texture_gun_base"):
+                texture = getattr(self, name, None)
                 if texture is not None:
-                    texture.destroy()
+                    # 上下文可能已经销毁过一次，二次 destroy 会抛 libshiboken 异常
+                    try:
+                        texture.destroy()
+                    except RuntimeError:
+                        pass
                     setattr(self, name, None)
+            for texture in self._texture_chrome.values():
+                try:
+                    texture.destroy()
+                except RuntimeError:
+                    pass
+            self._texture_chrome = {}
             for texture in self._texture_panels:
-                texture.destroy()
+                try:
+                    texture.destroy()
+                except RuntimeError:
+                    pass
             self._texture_panels = []
-            for obj in (self._vao_lit, self._vbo_lit, self._vao_tex, self._vbo_tex):
+            for obj in (self._vao_lit, self._vbo_lit, self._vao_tex, self._vbo_tex,
+                        self._vao_screen, self._vbo_screen):
                 if obj is not None:
-                    obj.destroy()
+                    try:
+                        obj.destroy()
+                    except RuntimeError:
+                        pass
             self._vao_lit = self._vbo_lit = self._vao_tex = self._vbo_tex = None
-            for program in (self._program_lit, self._program_tex):
+            self._vao_screen = self._vbo_screen = None
+            for program in (self._program_lit, self._program_tex, self._program_screen):
                 if program is not None:
-                    program.removeAllShaders()
-            self._program_lit = self._program_tex = None
+                    try:
+                        program.removeAllShaders()
+                    except RuntimeError:
+                        pass
+            self._program_lit = self._program_tex = self._program_screen = None
         finally:
             self._gl_ready = False
             self._gl = None
@@ -675,51 +938,108 @@ class BootGLView(QOpenGLWidget):
         gl.glClearColor(16.0 / 255.0, 6.0 / 255.0, 7.0 / 255.0, 1.0)
         gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
 
-        # 背景层是整屏贴图，绝不能写深度：否则后面所有几何都被它挡在深度测试外
+        # 背景是程序化的全屏四边形，不写深度：否则后面所有几何都被它挡在深度测试外
         gl.glDisable(GL_DEPTH_TEST)
         gl.glDepthMask(False)
-        self._paint_backdrop()
+        self._paint_background()
 
         gl.glEnable(GL_DEPTH_TEST)
         gl.glDepthMask(True)
         self._paint_disc()
         self._paint_panels()
-        # 枪改为启动页同款粒子版，在 _paint_overlay 里用 QPainter 画在最上层
+        self._paint_gun()
 
-    def _paint_backdrop(self):
-        """底图与网格各贴一层，随进度轻微推近，与软版的背景层等价。"""
-        if self._texture_backdrop is None:
+        # 贴图层都是薄片：深度测试照做（会被前面的几何挡住），但不写深度
+        gl.glDepthMask(False)
+        self._paint_hazard()
+        self._paint_gun_base()
+        self._paint_chrome()
+        gl.glDepthMask(True)
+
+        # 每次 alpha 混合都会削掉一点帧缓冲的 alpha：最后只开 alpha 通道清一次，
+        # 把整屏 alpha 写满。不然 grabFramebuffer 截出来的图是半透明的（叠白底就发灰）。
+        gl.glColorMask(False, False, False, True)
+        gl.glClearColor(0.0, 0.0, 0.0, 1.0)
+        gl.glClear(GL_COLOR_BUFFER_BIT)
+        gl.glColorMask(True, True, True, True)
+
+    def _paint_background(self):
+        """程序化背景：涡流、雾团、网格与暗角都在片元里生成，随相机偏转做视差。"""
+        program = self._program_screen
+        if program is None:
             return
+        width = max(1.0, float(self.width()))
+        height = max(1.0, float(self.height()))
         fade = _smooth(_clamp((self._t - BG_IN[0]) / (BG_IN[1] - BG_IN[0])))
-        zoom = 1.0 + 0.05 * _smooth(_clamp(self._t / DURATION))
-        self._draw_screen(self._texture_backdrop, zoom,
-                          QColor(255, 255, 255, int(255 * fade)))
-        # 网格的亮度与软版一致：开场 13/255，之后按 exp 衰减到约 6/255
+        # 与软件版同一条衰减曲线：开场 13/255，一秒后压到很低
         grid_fade = fade * (0.45 + 0.55 * math.exp(-max(0.0, self._t - 0.6)))
-        alpha = int(round(13 * grid_fade))
-        if alpha > 0:
-            self._draw_screen(self._texture_grid, zoom, QColor(255, 255, 255, alpha))
-
-    def _draw_screen(self, texture, zoom, tint):
-        """整屏贴图：位置直接给 NDC，MV 取单位矩阵，深度雾与这一层无关。"""
-        if texture is None:
-            return
-        program = self._program_tex
-        loc = self._loc_tex
         program.bind()
-        program.setUniformValue(loc["u_mvp"], QMatrix4x4())
-        program.setUniformValue(loc["u_view"], QMatrix4x4())
-        program.setUniformValue(loc["u_fog_amount"], 0.0)
-        program.setUniformValue(loc["u_tint"], tint)
-        texture.bind(0)
-        corners = ((-zoom, zoom), (zoom, zoom), (zoom, -zoom), (-zoom, -zoom))
-        floats = []
-        for index, uv in ((0, (0.0, 0.0)), (1, (1.0, 0.0)), (2, (1.0, 1.0)),
-                          (0, (0.0, 0.0)), (2, (1.0, 1.0)), (3, (0.0, 1.0))):
-            point = corners[index]
-            floats.extend((point[0], point[1], 0.0, uv[0], uv[1]))
-        self._draw(program, self._vao_tex, self._vbo_tex, floats, TEX_STRIDE, GL_TRIANGLES)
-        texture.release()
+        loc = self._loc_screen
+        program.setUniformValue(loc["u_cam"], QVector2D(self._cam_yaw, self._cam_pitch))
+        program.setUniformValue(loc["u_res"], QVector2D(width, height))
+        program.setUniformValue(loc["u_cells"], QVector2D(width / 56.0, height / 56.0))
+        self._set_float(loc["u_aspect"], width / height)
+        self._set_float(loc["u_time"], self._t)
+        self._set_float(loc["u_fade"], fade)
+        self._set_float(loc["u_grid"], grid_fade)
+        floats = (-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0)
+        self._draw(program, self._vao_screen, self._vbo_screen, floats, 2, GL_TRIANGLES)
+        program.release()
+
+    def _set_float(self, location, value):
+        """标量 uniform 只能直接走 glUniform1f：这台机器的 PySide6 把
+        setUniformValue(int, float) 派发成了整数版本，会抛 GL_INVALID_OPERATION，
+        值根本写不进去（背景的淡入与网格亮度都会停在下发的默认值上）。
+        """
+        if location is None or location < 0:
+            return
+        self._gl.glUniform1f(int(location), float(value))
+
+    def _paint_hazard(self):
+        """底部警示带：斜条纹贴在与盘面同一平面的窄条上，UV 随时间横移。"""
+        texture = self._texture_hazard
+        quad = self._hazard_quad
+        if texture is None or len(quad) < 4:
+            return
+        appear = _smooth(_clamp((self._t - 0.45) / 0.6))
+        if appear <= 0.001:
+            return
+        shift = (self._t * HAZARD_SPEED % HAZARD_PERIOD) / HAZARD_PERIOD
+        span = self._hazard_span
+        # u 取负偏移：采样往左退，条纹看起来就在往右走，与软件版同向
+        uvs = ((-shift, 0.0), (span - shift, 0.0), (span - shift, 1.0), (-shift, 1.0))
+        self._draw_quad(texture, quad, uvs,
+                        QColor(255, 255, 255, int(255 * appear)), 0.6)
+
+    def _paint_chrome(self):
+        """页眉、页脚、版本与跳过提示：四张文字贴图挂在盘面之后的平面上。"""
+        appear = _smooth(_clamp((self._t - 0.35) / 0.6))
+        if appear <= 0.001:
+            return
+        # 跳过提示前段淡入、临近结尾淡出；烤图时已是满亮度，这里只乘系数
+        hint = _clamp((self._t - 0.9) / 0.4) * (1.0 - _clamp((self._t - 3.6) / 0.5))
+        for key, texture in self._texture_chrome.items():
+            quad = self._chrome_quads.get(key)
+            if texture is None or not quad:
+                continue
+            alpha = appear * (hint if key == "hint" else 1.0)
+            if alpha <= 0.004:
+                continue
+            self._draw_texture(texture, quad,
+                               QColor(255, 255, 255, int(255 * alpha)), 1.0)
+
+    def _paint_gun_base(self):
+        """枪的底座：椭圆环与微粒是一张贴图，贴在枪所在的那层平面上。"""
+        texture = self._texture_gun_base
+        quad = self._gun_base_quad
+        if texture is None or len(quad) < 4:
+            return
+        appear = _smooth(_clamp((self._t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
+        if appear <= 0.001:
+            return
+        _px, _py, depth = self._soft._project3((GUN_X, GUN_Y, GUN_Z))
+        alpha = appear * self._soft._depth_shade(depth)
+        self._draw_texture(texture, quad, QColor(255, 255, 255, int(255 * alpha)), 0.8)
 
     def _paint_disc(self):
         """圆盘：一圈有厚度的侧壁，正面贴软件版烤的仪表；进度条与文字全在纹理里。"""
@@ -813,6 +1133,64 @@ class BootGLView(QOpenGLWidget):
             _quad(out, front[index], front[other], back[other], back[index])
         _quad(out, back[0], back[1], back[2], back[3])
 
+    def _paint_gun(self):
+        """左侧悬浮枪械：启动页同款粒子点云，按自转与拖动在 3D 里重新投影。"""
+        soft = self._soft
+        points = soft._gun_points
+        appear = _smooth(_clamp((self._t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
+        if not points or appear <= 0.001:
+            return
+
+        bob = 4.0 * math.sin(self._t * 0.9)
+        settle = _smooth(_clamp((self._t - 0.55) / 2.0))
+        # 姿态与软件版同一组角度：落定后只小幅摆动，不再整圈自转
+        yaw = -1.02 + 0.70 * settle + 0.132 * math.sin(self._t * 0.54) + self._yaw
+        pitch = 0.22 - 0.06 * settle + 0.034 * math.sin(self._t * 0.35 + 1.1) + self._pitch
+        # 相机倾角是叠进软版模型旋转里的：这里用 Ry(-yaw)·Rx(-pitch) 把它折掉
+        place, _facing = _xform(
+            (("y", -self._cam_yaw), ("x", -self._cam_pitch), ("x", pitch), ("y", yaw)),
+            GUN_WORLD,
+            (GUN_X - (1.0 - _ease_out(appear)) * 160.0, GUN_Y - bob, GUN_Z))
+
+        # 拼装感：粒子从左往右亮出来。这台机器不导出 glPointSize，
+        # 所以每个粒子画成一小片朝向相机的方片，尺寸按世界单位给。
+        reveal_x = -0.95 + 2.0 * _ease_out(appear)
+        near, far = [], []
+        for x, y, z, _tone in points:
+            if x > reveal_x:
+                continue
+            wx, wy, wz = place((x, y, z))
+            target = near if wz <= GUN_Z else far
+            target.append((wx, wy, wz))
+
+        def specks(batch, size):
+            verts = []
+            for wx, wy, wz in batch:
+                x0, x1 = wx - size, wx + size
+                y0, y1 = wy - size, wy + size
+                verts.extend((
+                    x0, y0, wz, 0.5, 0.5, x1, y0, wz, 0.5, 0.5, x1, y1, wz, 0.5, 0.5,
+                    x0, y0, wz, 0.5, 0.5, x1, y1, wz, 0.5, 0.5, x0, y1, wz, 0.5, 0.5))
+            return verts
+
+        halo = specks(near, 2.4) + specks(far, 2.2)
+        program = self._program_tex
+        loc = self._loc_tex
+        self._begin_lit((0.0, 0.0, 0.0), alpha=appear)
+        # 一层红晕 + 远近两档暖色粒子，叠出软件版那点全息发光
+        program.setUniformValue(loc["u_tint"], QColor(192, 57, 43, int(255 * appear * 0.22)))
+        if halo:
+            self._draw(program, self._vao_tex, self._vbo_tex, halo, TEX_STRIDE, GL_TRIANGLES)
+        warm = specks(near, 1.3)
+        program.setUniformValue(loc["u_tint"], QColor(240, 168, 120, int(255 * appear * 0.95)))
+        if warm:
+            self._draw(program, self._vao_tex, self._vbo_tex, warm, TEX_STRIDE, GL_TRIANGLES)
+        cool = specks(far, 1.1)
+        program.setUniformValue(loc["u_tint"], QColor(181, 82, 58, int(255 * appear * 0.9)))
+        if cool:
+            self._draw(program, self._vao_tex, self._vbo_tex, cool, TEX_STRIDE, GL_TRIANGLES)
+        self._end_lit()
+
     def _begin_lit(self, color, far=None, alpha=1.0, anchor=(0.0, 0.0, 0.0),
                    span=1.0, normal=(0.0, 0.0, -1.0)):
         """几何体的公共状态。
@@ -828,7 +1206,7 @@ class BootGLView(QOpenGLWidget):
         program.setUniformValue(loc["u_view"], self._view)
         program.setUniformValue(loc["u_fog_color"], self._fog_color)
         program.setUniformValue(loc["u_fog_range"], self._fog_range)
-        program.setUniformValue(loc["u_fog_amount"], self._fog_amount)
+        self._set_float(loc["u_fog_amount"], self._fog_amount)
         program.setUniformValue(loc["u_tint"],
                                 QColor(int(color[0] * 255), int(color[1] * 255),
                                        int(color[2] * 255), int(255 * alpha)))
@@ -842,7 +1220,7 @@ class BootGLView(QOpenGLWidget):
         program.setUniformValue(loc["u_view"], self._view)
         program.setUniformValue(loc["u_fog_color"], self._fog_color)
         program.setUniformValue(loc["u_fog_range"], self._fog_range)
-        program.setUniformValue(loc["u_fog_amount"], self._fog_amount)
+        self._set_float(loc["u_fog_amount"], self._fog_amount)
 
     def _draw(self, program, vao, vbo, floats, stride, mode):
         if len(floats) < stride * 2:
@@ -856,8 +1234,12 @@ class BootGLView(QOpenGLWidget):
         vao.release()
 
     def _draw_texture(self, texture, corners, tint, fog_amount=None):
-        floats = []
         uvs = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+        self._draw_quad(texture, corners, uvs, tint, fog_amount)
+
+    def _draw_quad(self, texture, corners, uvs, tint, fog_amount=None):
+        """带自定义 uv 的四边形：警示带靠 u 越界 + Repeat 让条纹自己滚。"""
+        floats = []
         for index in (0, 1, 2, 0, 2, 3):
             point = corners[index]
             uv = uvs[index]
@@ -867,63 +1249,20 @@ class BootGLView(QOpenGLWidget):
         program.bind()
         self._common_uniforms(program, loc)
         if fog_amount is not None:
-            program.setUniformValue(loc["u_fog_amount"], fog_amount)
+            self._set_float(loc["u_fog_amount"], fog_amount)
         program.setUniformValue(loc["u_tint"], tint)
         texture.bind(0)
         self._draw(program, self._vao_tex, self._vbo_tex, floats, TEX_STRIDE, GL_TRIANGLES)
         texture.release()
 
-    # ---------- 平面叠加 ----------
+    # ---------- 圆角遮罩 ----------
 
     def _paint_overlay(self):
-        """警示带、页眉页脚、跳过提示与枪的底座：这一层保持平面，交给 QPainter。"""
+        """只剩四角遮罩：内容全在场景里，这里不再往屏幕上平贴任何东西。"""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        rect = QRectF(self.rect())
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, theme.RADIUS, theme.RADIUS)
-        painter.setClipPath(clip)
-
-        self._paint_gun_base(painter)
-        # 粒子枪：与启动页同款，叠层里直接调软件版的粒子绘制
-        self._soft._paint_gun_particles(painter, self._t, 1.0)
-        self._soft._paint_hazard(painter, rect, self._t)
-        self._soft._paint_chrome(painter, rect, self._t)
-        painter.setClipping(False)
-        self._mask_corners(painter, rect)
+        self._mask_corners(painter, QRectF(self.rect()))
         painter.end()
-
-    def _paint_gun_base(self, painter):
-        """枪的底座与漂浮微粒：纯平面装饰，跟着锚点的投影走。"""
-        soft = self._soft
-        appear = _smooth(_clamp((self._t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
-        if appear <= 0.001 or not soft._specks:
-            return
-        bob = 4.0 * math.sin(self._t * 0.9)
-        anchor_x, anchor_y, depth = self._project_world(GUN_X, GUN_Y, GUN_Z)
-        base_y = anchor_y + bob + 118.0
-        painter.setOpacity(appear * soft._depth_shade(depth))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QColor(192, 57, 43, 90))
-        painter.drawEllipse(QPointF(anchor_x, base_y), 172.0, 24.0)
-        painter.setPen(QColor(228, 87, 63, 52))
-        for index in range(24):
-            angle = index * math.tau / 24.0
-            inner = 158.0 + (10.0 if index % 3 == 0 else 5.0)
-            painter.drawLine(
-                QPointF(anchor_x + math.cos(angle) * inner,
-                        base_y + math.sin(angle) * inner * 0.14),
-                QPointF(anchor_x + math.cos(angle) * 176.0,
-                        base_y + math.sin(angle) * 176.0 * 0.14))
-        painter.setPen(Qt.PenStyle.NoPen)
-        for ox, oy, phase, speed, size in soft._specks:
-            lift = math.sin(self._t * speed + phase) * 4.0
-            painter.setBrush(QColor(232, 138, 102, int(
-                255 * appear * 0.5 * (0.18 + 0.42 * (0.5 + 0.5 * math.sin(
-                    self._t * speed + phase))))))
-            painter.drawEllipse(QPointF(anchor_x + ox, base_y + oy + lift), size, size)
-        painter.setOpacity(1.0)
 
     def _mask_corners(self, painter, rect):
         """GL 的帧缓冲是方的：圆角外那四小块补成外壳色，别露出直角。"""
@@ -935,18 +1274,66 @@ class BootGLView(QOpenGLWidget):
         painter.fillPath(outer.subtracted(inner), QColor(theme.SHELL))
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
-    def _project_world(self, x, y, z):
-        """世界坐标 → 屏幕，与 _build_matrices 的相机同一套公式，给平面叠加层用。"""
-        center = self._soft._disc_center()
-        ca, sa = math.cos(self._cam_yaw), math.sin(self._cam_yaw)
-        cb, sb = math.cos(self._cam_pitch), math.sin(self._cam_pitch)
+    # ---------- 平面元素在场景里的位置 ----------
+
+    @staticmethod
+    def _project_point(x, y, z, yaw, pitch):
+        """世界坐标 → 相对盘心的 (向右, 向下) 屏幕偏移，与投影矩阵同一套相机。"""
+        ca, sa = math.cos(yaw), math.sin(yaw)
+        cb, sb = math.cos(pitch), math.sin(pitch)
         x1 = x * ca + z * sa
         z1 = z * ca - x * sa
         y2 = y * cb - z1 * sb
         z2 = z1 * cb + y * sb
-        depth = CAM_DIST + z2
+        depth = max(CAM_DIST * 0.4, CAM_DIST + z2)
         k = CAM_FOCAL / depth
-        return center.x() + x1 * k, center.y() - y2 * k, depth
+        return x1 * k, -y2 * k
+
+    def _gun_base_anchor(self):
+        """枪底座在软件版里的落点：按稳定机位算，之后跟着场景一起摆。"""
+        center = self._soft._disc_center()
+        dx, dy = self._project_point(GUN_X, GUN_Y, GUN_Z, CAM_YAW_SET, CAM_PITCH_SET)
+        return center.x() + dx, center.y() + dy + 118.0
+
+    def _screen_to_world(self, point, z):
+        """屏幕上的一点 → 场景里 z 平面上的世界坐标。
+
+        反解只按稳定机位做一次：位置一旦落在场景里，相机一转这些平面元素就跟着
+        盘面一起摆；逐帧反解会把位移抵消掉，等于又贴回屏幕。
+        """
+        center = self._soft._disc_center()
+        ca, sa = math.cos(CAM_YAW_SET), math.sin(CAM_YAW_SET)
+        cb, sb = math.cos(CAM_PITCH_SET), math.sin(CAM_PITCH_SET)
+        target_x = point.x() - center.x()
+        target_y = center.y() - point.y()
+        x, y = target_x, target_y
+        for _ in range(6):
+            x1 = x * ca + z * sa
+            z1 = z * ca - x * sa
+            y2 = y * cb - z1 * sb
+            z2 = z1 * cb + y * sb
+            depth = max(CAM_DIST * 0.4, CAM_DIST + z2)
+            k = CAM_FOCAL / depth
+            x += (target_x - x1 * k) / k
+            y += (target_y - y2 * k) / k
+        return x, y, z
+
+    def _plane_quad(self, rect, z):
+        """屏幕矩形 → z 平面上的四个角（左上、右上、右下、左下）。"""
+        corners = (rect.topLeft(), rect.topRight(), rect.bottomRight(), rect.bottomLeft())
+        return [self._screen_to_world(point, z) for point in corners]
+
+    def _build_layers(self):
+        """平面元素在场景里的位置：尺寸一变就重算，逐帧只做投影。"""
+        height = float(self.height())
+        band = QRectF(MARGIN, height - 70.0, float(self.width()) - MARGIN * 2.0, 18.0)
+        self._hazard_quad = self._plane_quad(band, 0.0)
+        self._hazard_span = band.width() / HAZARD_PERIOD
+        self._chrome_quads = {key: self._plane_quad(rect, CHROME_Z)
+                              for key, rect in self._chrome_rects().items()}
+        anchor_x, anchor_y = self._gun_base_anchor()
+        self._gun_base_quad = self._plane_quad(
+            QRectF(anchor_x - 184.0, anchor_y - 34.0, 368.0, 68.0), GUN_Z + 6.0)
 
     def _paint_software(self):
         """GL 资源没起来时的兜底：把软件版的绘制顺序原样搬到这个控件里。"""

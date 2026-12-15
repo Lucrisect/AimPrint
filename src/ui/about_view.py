@@ -5,6 +5,8 @@ about_view
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
+import threading
+
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPen
 
@@ -68,7 +70,7 @@ class AboutView(SettingsPage):
         self.org_link.move(int(x0 + label_w + 18), 306)
 
     def resizeEvent(self, event):
-        w, h = self.width(), self.height()
+        h = self.height()
         x0 = CONTENT_PAD + self.content_rect().left()
         self.check_button.setGeometry(int(x0), h - 160, 170, 46)
         self._layout_org_link()
