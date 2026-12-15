@@ -40,8 +40,8 @@ def main():
     window.stack.addWidget(update_view)
 
     def enter_main():
-        window.set_page(main_view, animate=False)
         main_view.start()
+        window.push_page(main_view, splash.paint_push)
 
     def open_main():
         window.set_page(main_view, back=True)

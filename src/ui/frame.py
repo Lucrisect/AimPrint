@@ -15,6 +15,7 @@ from src.ui import theme
 
 SHIFT = 30
 DURATION = 200
+PUSH_DURATION = 800
 
 
 class CloseButton(QWidget):
@@ -53,6 +54,52 @@ class CloseButton(QWidget):
         box = QRectF(self.rect()).adjusted(10, 10, -10, -10)
         painter.drawLine(box.topLeft(), box.bottomRight())
         painter.drawLine(box.topRight(), box.bottomLeft())
+
+
+class _PushTransition(QWidget):
+    """镜头前推过渡：每帧调用启动页的实时渲染回调，画在其上。
+
+    渲染方直接拿到 (painter, rect, progress)，不需要把页面截成静态图；
+    底层新页面同步开始入场，推进结束后叠加层自删。
+    """
+
+    finished = Signal()
+
+    def __init__(self, render, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._render = render
+        self._progress = 0.0
+        self.setGeometry(parent.rect())
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setDuration(PUSH_DURATION)
+        self._anim.setEasingCurve(QEasingCurve.Type.Linear)
+        self._anim.valueChanged.connect(self._on_value)
+        self._anim.finished.connect(self.finished.emit)
+
+    def start(self):
+        self._anim.start()
+
+    def stop(self):
+        self._anim.stop()
+
+    def _on_value(self, value):
+        self._progress = float(value)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = QRectF(self.rect())
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, theme.RADIUS, theme.RADIUS)
+        painter.setClipPath(clip)
+        self._render(painter, rect, self._progress)
 
 
 class _RegionTransition(QWidget):
@@ -149,7 +196,26 @@ class ShellWindow(QWidget):
         self._switch_anim = None
         self._switch_widgets = None
         self._region_overlay = None
+        self._push_overlay = None
         self._layout_children()
+
+    def push_page(self, widget, render):
+        """切入新页面，并用实时渲染回调播放镜头前推过渡。"""
+        self._stop_transition()
+        self.stack.setCurrentWidget(widget)
+        widget.resize(self.stack.size())
+        overlay = _PushTransition(render, self.stack)
+        overlay.finished.connect(lambda ov=overlay: self._drop_push_overlay(ov))
+        self._push_overlay = overlay
+        overlay.show()
+        overlay.raise_()
+        overlay.start()
+
+    def _drop_push_overlay(self, overlay):
+        if self._push_overlay is overlay:
+            self._push_overlay = None
+        overlay.hide()
+        overlay.deleteLater()
 
     def set_page(self, widget, animate=True, back=False, region=None):
         """切换当前页面；默认整页播放横向滑动淡入淡出过渡。
@@ -227,7 +293,13 @@ class ShellWindow(QWidget):
         self._switch_anim = a1
 
     def _stop_transition(self):
-        """中止正在进行的过渡：整页动画复位页面，局部过渡移除叠加层。"""
+        """中止正在进行的过渡：整页动画复位页面，叠加层移除。"""
+        if self._push_overlay is not None:
+            overlay = self._push_overlay
+            self._push_overlay = None
+            overlay.stop()
+            overlay.hide()
+            overlay.deleteLater()
         if self._region_overlay is not None:
             overlay = self._region_overlay
             self._region_overlay = None
