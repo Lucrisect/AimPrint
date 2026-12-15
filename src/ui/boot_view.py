@@ -26,7 +26,7 @@ from PySide6.QtWidgets import QWidget
 
 from src.core.i18n import tr
 from src.ui import theme
-from src.ui.splash import RIFLE_BOXES
+from src.ui.splash import BUCKET_COLORS, BUCKET_WIDTHS, HOT, _build_guns
 from src.ui.widgets import ui_font
 
 STEP = 0.016
@@ -106,22 +106,6 @@ def _color(hex_string, alpha=255):
     return color
 
 
-def _box_edges(box):
-    """盒体的十二条棱，用于线框。"""
-    x0, x1, y0, y1, z0, z1 = box[:6]
-    edges = []
-    for y in (y0, y1):
-        for z in (z0, z1):
-            edges.append(((x0, y, z), (x1, y, z)))
-    for x in (x0, x1):
-        for z in (z0, z1):
-            edges.append(((x, y0, z), (x, y1, z)))
-    for x in (x0, x1):
-        for y in (y0, y1):
-            edges.append(((x, y, z0), (x, y, z1)))
-    return edges
-
-
 class BootView(QWidget):
     """开机自检页，进度走满后由 finished 交给主界面。"""
 
@@ -136,7 +120,7 @@ class BootView(QWidget):
         self._t = 0.0
         self._built = False
         self._backdrop = None
-        self._edges = []
+        self._gun_points = []
         self._specks = []
         self._panel_faces = []
         self._done = False
@@ -163,9 +147,17 @@ class BootView(QWidget):
             "gear": ui_font(12, QFont.Weight.DemiBold, 0.4),
             "status": ui_font(10, QFont.Weight.Medium, 2.2),
             "foot": ui_font(11, QFont.Weight.Normal, 0.5),
+            "panel_index": ui_font(9, QFont.Weight.DemiBold, 0.8),
+            "panel_tag": ui_font(8, QFont.Weight.Medium, 1.5),
+            "panel_title": ui_font(15, QFont.Weight.DemiBold, 0.6),
+            "panel_desc": ui_font(10, QFont.Weight.Normal, 0.2),
         }
         self._mono = QFont(theme.FONT_MONO)
         self._mono.setPixelSize(9)
+        self._panel_value_font = QFont(theme.FONT_MONO)
+        self._panel_value_font.setPixelSize(12)
+        self._panel_value_font.setWeight(QFont.Weight.DemiBold)
+        self._panel_value_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.4)
         self._texts = {}
         self.refresh_texts()
 
@@ -181,7 +173,18 @@ class BootView(QWidget):
             "skip": tr("boot.skip_hint"),
             "offline": tr("splash.footer_offline"),
             "sequence": tr("boot.sequence"),
+            "panels": (
+                (tr("boot.panel_1_tag"), tr("boot.panel_1_title"),
+                 tr("boot.panel_1_value"), tr("boot.panel_1_desc")),
+                (tr("boot.panel_2_tag"), tr("boot.panel_2_title"),
+                 tr("boot.panel_2_value"), tr("boot.panel_2_desc")),
+                (tr("boot.panel_3_tag"), tr("boot.panel_3_title"),
+                 tr("boot.panel_3_value"), tr("boot.panel_3_desc")),
+            ),
         }
+        # 浮板正面烤图里有文案，换语言后要重新烤
+        if self._panel_faces:
+            self._panel_faces = self._build_panel_faces()
         self.update()
 
     def renderer_info(self):
@@ -392,16 +395,9 @@ class BootView(QWidget):
             return
         self._built = True
 
-        edges = []
-        for box in RIFLE_BOXES:
-            for a, b in _box_edges(box):
-                edges.append((a, b))
-        xs = [p[0] for edge in edges for p in edge]
-        ys = [p[1] for edge in edges for p in edge]
-        ox = (min(xs) + max(xs)) / 2.0
-        oy = (min(ys) + max(ys)) / 2.0
-        self._edges = [((a[0] - ox, a[1] - oy, a[2]), (b[0] - ox, b[1] - oy, b[2]))
-                       for a, b in edges]
+        # 枪的粒子几何直接复用启动页那份：同一把步枪、同一套亮暗与配色
+        rifle, _sniper = _build_guns()
+        self._gun_points = rifle
 
         # 全息底座的漂浮微粒：位置固定，逐帧只做上下摆动，避免每帧重新随机。
         rng = random.Random(20261215)
@@ -572,78 +568,123 @@ class BootView(QWidget):
                 z2)
 
     def _paint_gun(self, painter, t, alpha, drift=0.0):
-        """左侧悬浮枪械：红橙线框，缓慢摆动，鼠标拖动可自由旋转。"""
-        if not self._edges:
-            return
+        """左侧悬浮枪械：和启动页同款的粒子枪，随相机摆动，拖动可旋转。"""
         appear = _smooth(_clamp((t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
         if appear <= 0.001 or alpha <= 0.001:
             return
+        self._paint_gun_base(painter, t, alpha, drift, appear)
+        self._paint_gun_particles(painter, t, alpha, drift, appear)
 
+    def _paint_gun_base(self, painter, t, alpha=1.0, drift=0.0, appear=None):
+        """全息底座与漂浮微粒：锚点跟着相机投影走。"""
+        if appear is None:
+            appear = _smooth(_clamp((t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
+        if appear <= 0.001 or alpha <= 0.001 or not self._specks:
+            return
         bob = 4.0 * math.sin(t * 0.9)
-        # 枪的锚点比盘面更靠近相机，落点与缩放都带上视差；相机转动也一并叠进模型旋转，
-        # 于是运镜时枪和浮板、圆盘是同一个空间里一起转的。
         anchor_x, anchor_y, depth = self._project3((GUN_X, GUN_Y, GUN_Z))
-        gain = GUN_SCALE * CAM_FOCAL / depth
-        center = QPointF(anchor_x + drift, anchor_y + bob)
-        # 一圈圈地转：0.95 rad/s，五秒里大约转四分之三圈，能看清轮廓也看得出在转。
-        yaw = -0.30 + 0.95 * t + self._yaw - self._cam_yaw
-        pitch = 0.10 * math.sin(t * 0.5) + self._pitch + self._cam_pitch
-        reveal_x = -0.95 + 2.0 * _ease_out(appear)
+        base_x = anchor_x + drift
+        base_y = anchor_y + bob + 118.0
+        shade = alpha * appear * self._depth_shade(depth)
 
         painter.save()
-        painter.setOpacity(alpha * self._depth_shade(depth))
-
-        near, far, node = [], [], []
-        for a, b in self._edges:
-            ax, ay, az = self._project(a, yaw, pitch, center, gain)
-            bx, by, bz = self._project(b, yaw, pitch, center, gain)
-            front = (az + bz) * 0.5
-            level = _clamp(0.5 - front * 0.9)
-            if (a[0] + b[0]) * 0.5 > reveal_x:
-                continue
-            (near if level > 0.55 else far).append((ax, ay, bx, by, level))
-            if level > 0.62:
-                node.append((ax, ay))
-                node.append((bx, by))
-
         painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        # 远处棱线先铺一层宽而淡的底，近处再压一条细亮线：线框才有全息的发光感
-        painter.setPen(QPen(_color(C_RED, 42), 3.6))
-        for ax, ay, bx, by, _level in near:
-            painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
-        for group, color, width in ((far, _color("#a84a34", 150), 1.0),
-                                    (near, _color("#f0a878", 228), 1.3)):
-            painter.setPen(QPen(color, width))
-            for ax, ay, bx, by, _level in group:
-                painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(_color("#ffe2cc", 190))
-        for x, y in node:
-            painter.drawEllipse(QPointF(x, y), 1.2, 1.2)
-
-        # 底座：一圈椭圆与刻度，撑住“悬浮在台上”的感觉
-        base_y = center.y() + 118
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(_color(C_RED, 90 * appear), 1.0))
-        painter.drawEllipse(QPointF(center.x(), base_y), 172.0, 24.0)
-        painter.setPen(QPen(_color(C_RED_HI, 52 * appear), 1.0))
+        painter.setPen(QPen(_color(C_RED, 90 * shade), 1.0))
+        painter.drawEllipse(QPointF(base_x, base_y), 172.0, 24.0)
+        painter.setPen(QPen(_color(C_RED_HI, 52 * shade), 1.0))
         for index in range(24):
             angle = index * math.tau / 24.0
             inner = 158.0 + (10.0 if index % 3 == 0 else 5.0)
             painter.drawLine(
-                QPointF(center.x() + math.cos(angle) * inner, base_y + math.sin(angle) * inner * 0.14),
-                QPointF(center.x() + math.cos(angle) * 176.0, base_y + math.sin(angle) * 176.0 * 0.14))
+                QPointF(base_x + math.cos(angle) * inner,
+                        base_y + math.sin(angle) * inner * 0.14),
+                QPointF(base_x + math.cos(angle) * 176.0,
+                        base_y + math.sin(angle) * 176.0 * 0.14))
 
-        painter.setBrush(_color("#e88a66", 130))
+        painter.setBrush(_color("#e88a66", 130 * shade))
         painter.setPen(Qt.PenStyle.NoPen)
         for ox, oy, phase, speed, size in self._specks:
             lift = math.sin(t * speed + phase) * 4.0
-            painter.setOpacity(alpha * self._depth_shade(depth)
+            painter.setOpacity(alpha * appear * self._depth_shade(depth)
                                * (0.18 + 0.42 * (0.5 + 0.5 * math.sin(t * speed + phase))))
-            painter.drawEllipse(QPointF(center.x() + ox, base_y + oy + lift), size, size)
+            painter.drawEllipse(QPointF(base_x + ox, base_y + oy + lift), size, size)
         painter.restore()
+
+    def _paint_gun_particles(self, painter, t, alpha=1.0, drift=0.0, appear=None):
+        """粒子枪：沿用启动页的深度分档、铜橙配色与高光核心。"""
+        if not self._gun_points:
+            return
+        if appear is None:
+            appear = _smooth(_clamp((t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
+        if appear <= 0.001 or alpha <= 0.001:
+            return
+
+        bob = 4.0 * math.sin(t * 0.9)
+        anchor_x, anchor_y, depth = self._project3((GUN_X, GUN_Y, GUN_Z))
+        gain = GUN_SCALE * CAM_FOCAL / depth
+        center = QPointF(anchor_x + drift, anchor_y + bob)
+        # 姿态照启动页：拼装落定后只是小幅摆动，不再整圈自转，
+        # 否则枪转到侧立时会缩成一根竖直的粒子柱，看不出是枪。
+        settle = _smooth(_clamp((t - 0.55) / 2.0))
+        yaw = -1.02 + 0.70 * settle + 0.132 * math.sin(t * 0.54) + self._yaw
+        pitch = 0.22 - 0.06 * settle + 0.034 * math.sin(t * 0.35 + 1.1) + self._pitch
+
+        # 拼装感：粒子从左往右亮出来，入场前半秒还不满整把枪
+        reveal_x = -0.95 + 2.0 * _ease_out(appear)
+        fade = _clamp(t / 0.28)
+        shade = alpha * self._depth_shade(depth)
+        left, top = -16.0, -16.0
+        right, bottom = self.width() + 16.0, self.height() + 16.0
+
+        dots = {}
+        for x, y, z, tone in self._gun_points:
+            if x > reveal_x:
+                continue
+            px, py, z2 = self._project((x, y, z), yaw, pitch, center, gain)
+            if not (left < px < right and top < py < bottom):
+                continue
+            near = _clamp(0.5 + z2 * 0.9)
+            bucket = int(near * (len(BUCKET_COLORS) - 1) + 0.5)
+            level = int(_clamp(tone * fade) * 7.0 + 0.5)
+            if level <= 0:
+                continue
+            key = (bucket, level, 1 if tone > 1.0 else 0)
+            poly = dots.get(key)
+            if poly is None:
+                poly = QPolygonF()
+                dots[key] = poly
+            poly.append(QPointF(px, py))
+
+        for (bucket, level, hot), poly in sorted(dots.items(), key=lambda item: item[0]):
+            ratio = level / 7.0
+            if hot:
+                r, g, b = HOT
+                alpha_byte = int(255 * ratio * shade)
+            else:
+                r, g, b, base_alpha = BUCKET_COLORS[bucket]
+                alpha_byte = int(base_alpha * ratio * shade)
+            if alpha_byte <= 2:
+                continue
+            width = BUCKET_WIDTHS[bucket] * (0.72 + 0.4 * ratio)
+
+            # 近处粒子补一圈极淡的虚光，再压一颗硬芯，点才不是硬邦邦的圆点
+            if bucket >= 4 and appear > 0.45:
+                pen = QPen(QColor(r, g, b, int(alpha_byte * 0.10)), width * 2.2)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.drawPoints(poly)
+
+            pen = QPen(QColor(r, g, b, alpha_byte), width)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawPoints(poly)
+
+            if bucket >= 4 and appear > 0.45 and ratio > 0.55:
+                core = QPen(QColor(252, 240, 228, int(alpha_byte * 0.82)),
+                            max(0.9, width * 0.42))
+                core.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(core)
+                painter.drawPoints(poly)
 
     def _paint_panels(self, painter, t, alpha=1.0, dx=0.0):
         """右侧三块悬浮空板：错峰滑入，之后轻微浮动；按深度远近排序，远的先画。"""
@@ -729,13 +770,38 @@ class BootView(QWidget):
                 painter.drawLine(QPointF(corner_x, corner_y),
                                  QPointF(corner_x, corner_y + sy * length))
 
-            painter.setFont(self._fonts["tiny"])
-            painter.setPen(_color("#e8825a", 210))
+            tag, title, value, desc = self._texts["panels"][index]
+
+            painter.setFont(self._fonts["panel_index"])
+            painter.setPen(_color("#e8825a", 225))
             painter.drawText(QPointF(rect.left() + 14, rect.top() + 22), f"0{index + 1}")
 
-            painter.setPen(QPen(_color("#311715", 220), 1.0))
-            painter.drawLine(QPointF(rect.left() + 14, rect.top() + 34),
-                             QPointF(rect.right() - 14, rect.top() + 34))
+            painter.setFont(self._fonts["panel_tag"])
+            painter.setPen(_color("#a8573f", 215))
+            painter.drawText(QRectF(rect.left() + 40, rect.top() + 11, PANEL_W - 54, 14),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, tag)
+
+            painter.setPen(QPen(_color("#3a1715", 230), 1.0))
+            painter.drawLine(QPointF(rect.left() + 14, rect.top() + 32),
+                             QPointF(rect.right() - 14, rect.top() + 32))
+
+            painter.setFont(self._fonts["panel_title"])
+            painter.setPen(_color(C_WARM, 240))
+            painter.drawText(QPointF(rect.left() + 14, rect.top() + 60), title)
+
+            painter.setFont(self._panel_value_font)
+            painter.setPen(_color(C_ORANGE, 230))
+            painter.drawText(QRectF(rect.left() + 84, rect.top() + 38, PANEL_W - 98, 26),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, value)
+
+            painter.setFont(self._fonts["panel_desc"])
+            painter.setPen(_color("#a96652", 225))
+            painter.drawText(QPointF(rect.left() + 14, rect.top() + 82), desc)
+
+            # 底部短强调线：标题区与底部收口
+            painter.setPen(QPen(_color(C_RED, 160), 1.2))
+            painter.drawLine(QPointF(rect.left() + 14, rect.top() + 92),
+                             QPointF(rect.left() + 44, rect.top() + 92))
             painter.end()
             faces.append(canvas)
         return faces
@@ -1036,7 +1102,8 @@ class BootView(QWidget):
         painter.fillRect(band, QColor(12, 4, 5, 240))
 
         width = 14.0
-        shift = (t * 22.0) % width
+        # 条纹周期是两倍条宽：按 2*width 取模，回绕才看不出来（按 width 会每半拍跳一次）
+        shift = (t * 22.0) % (width * 2.0)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(_color("#7a1d14", 190))
         x = band.left() - width * 2 + shift

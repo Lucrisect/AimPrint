@@ -25,8 +25,8 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from src.ui import theme
 from src.ui.boot_view import (BG_IN, CAM_DIST, CAM_FOCAL, DISC_IN, DISC_R, DISC_SRC,
-                              DISC_T, DURATION, DIST, FOCAL, GUN_IN, GUN_SCALE, GUN_X,
-                              GUN_Y, GUN_Z, PANEL_DELAY, PANEL_DUR, PANEL_T, SKIP_TO,
+                              DISC_T, DURATION, GUN_IN, GUN_X, GUN_Y, GUN_Z,
+                              PANEL_DELAY, PANEL_DUR, PANEL_T, SKIP_TO,
                               STEP, BootView, _clamp, _ease_out, _smooth)
 
 # 这台机器上 QOpenGLFunctions 不导出 GL 枚举，直接写数值，省掉一层依赖。
@@ -44,10 +44,6 @@ GL_FLOAT = 0x1406
 
 LIT_STRIDE = 3           # 位置 3
 TEX_STRIDE = 5           # 位置 3 + 纹理坐标 2
-
-# 枪在软版里走的是它自己的一套透视（FOCAL/DIST 把米压到屏幕上），
-# 换到世界空间只要把这段放大比折算成一个常数即可。
-GUN_WORLD = GUN_SCALE * FOCAL / DIST
 
 _VS_LIT = """
 #version 330 core
@@ -250,6 +246,7 @@ class BootGLView(QOpenGLWidget):
         self._loc_tex = {}
         self._gl = None
         self._gl_ready = False
+        self._gl_broken = False
         self._gl_info = ""
         self._vao_lit = self._vbo_lit = None
         self._vao_tex = self._vbo_tex = None
@@ -275,6 +272,7 @@ class BootGLView(QOpenGLWidget):
 
     def refresh_texts(self):
         self._soft.refresh_texts()
+        self._textures_dirty = True
         self.update()
 
     def start(self):
@@ -352,6 +350,16 @@ class BootGLView(QOpenGLWidget):
 
     # ---------- 构建 ----------
 
+    def hideEvent(self, event):
+        # 离开自检页（进入主界面/关闭窗口）时上下文还活着，把纹理与 VAO 真正销毁；
+        # 等上下文随控件析构再释放，Python 回收会逐张刷 “destroy without current context”
+        self._release_gl()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._release_gl()
+        super().closeEvent(event)
+
     def resizeEvent(self, event):
         self._built = False
         self._textures_dirty = True
@@ -373,8 +381,15 @@ class BootGLView(QOpenGLWidget):
     # ---------- GL 资源 ----------
 
     def initializeGL(self):
-        # 这里抛异常会让 Qt 在绘制回调中带着半初始化的状态继续跑，直接崩进程；
-        # 探针已经在 __init__ 里验过着色器，真出了意外就退回软件绘制。
+        self._init_gl()
+
+    def _init_gl(self):
+        """创建 GL 程序、VAO 与静态纹理；上下文销毁后若再次显示也能重新来一遍。
+
+        这里抛异常会让 Qt 在绘制回调中带着半初始化的状态继续跑，直接崩进程；
+        探针已经在 __init__ 里验过着色器，真出了意外就退回软件绘制。
+        """
+        self._gl_broken = False
         try:
             self._gl = self.context().functions()
             self._gl.initializeOpenGLFunctions()
@@ -404,6 +419,8 @@ class BootGLView(QOpenGLWidget):
             self._program_tex.release()
         except Exception:
             self._gl_ready = False
+            self._gl_broken = True
+            self._gl = None
             return
 
         self._textures_dirty = True
@@ -543,24 +560,73 @@ class BootGLView(QOpenGLWidget):
         """盘面纹理逐帧换内容：只覆写像素，不重建纹理对象。"""
         image = self._transparent_black(
             pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888))
-        if self._texture_face is None or self._texture_face.width() != image.width():
-            if self._texture_face is not None:
-                self._texture_face.destroy()
-            self._texture_face = self._make_texture(image)
+        texture = self._texture_face
+        if (texture is None or texture.width() != image.width()
+                or texture.height() != image.height()):
+            if texture is not None:
+                texture.destroy()
+            texture = self._make_texture(image)
+            self._texture_face = texture
         else:
-            self._texture_face.setData(
-                image, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
-        return self._texture_face
+            # 按层覆写像素：QImage 便捷重载每次都会重新设格式/尺寸/层数，
+            # 已分配存储的纹理会逐帧刷三条“storage already allocated”告警。
+            texture.setData(0, QOpenGLTexture.PixelFormat.RGBA,
+                            QOpenGLTexture.PixelType.UInt8, image.constBits())
+        return texture
 
     # ---------- 绘制 ----------
 
+    def _release_gl(self):
+        """在上下文仍可用时释放全部 GL 资源（隐藏、关闭或重新布置页面时调用）。"""
+        if self._gl is None:
+            return
+        if self.context() is None:
+            return
+        try:
+            self.makeCurrent()
+        except RuntimeError:
+            return
+        try:
+            for name in ("_texture_backdrop", "_texture_grid",
+                         "_texture_face", "_texture_white"):
+                texture = getattr(self, name)
+                if texture is not None:
+                    texture.destroy()
+                    setattr(self, name, None)
+            for texture in self._texture_panels:
+                texture.destroy()
+            self._texture_panels = []
+            for obj in (self._vao_lit, self._vbo_lit, self._vao_tex, self._vbo_tex):
+                if obj is not None:
+                    obj.destroy()
+            self._vao_lit = self._vbo_lit = self._vao_tex = self._vbo_tex = None
+            for program in (self._program_lit, self._program_tex):
+                if program is not None:
+                    program.removeAllShaders()
+            self._program_lit = self._program_tex = None
+        finally:
+            self._gl_ready = False
+            self._gl = None
+            self._textures_dirty = True
+            self.doneCurrent()
+
+    def _sync_soft(self):
+        """把当前时间与手动拖动角度同步给软件替身（粒子枪、烤图与推进过渡共用）。"""
+        soft = self._soft
+        soft._t = self._t
+        soft._yaw = self._yaw
+        soft._pitch = self._pitch
+        soft._update_camera(self._t)
+
     def paintGL(self):
+        if not self._gl_ready and not self._gl_broken and self.context() is not None:
+            self._init_gl()
         if not self._gl_ready:
             self._paint_software()
             return
         self._ensure_built()
         self._ensure_textures()
-        self._soft._t = self._t
+        self._sync_soft()
         self._update_camera(self._t)
         self._build_matrices()
         self._paint_scene()
@@ -618,7 +684,7 @@ class BootGLView(QOpenGLWidget):
         gl.glDepthMask(True)
         self._paint_disc()
         self._paint_panels()
-        self._paint_gun()
+        # 枪改为启动页同款粒子版，在 _paint_overlay 里用 QPainter 画在最上层
 
     def _paint_backdrop(self):
         """底图与网格各贴一层，随进度轻微推近，与软版的背景层等价。"""
@@ -747,53 +813,6 @@ class BootGLView(QOpenGLWidget):
             _quad(out, front[index], front[other], back[other], back[index])
         _quad(out, back[0], back[1], back[2], back[3])
 
-    def _paint_gun(self):
-        """左侧悬浮枪械：线框按自转与拖动旋转，远处偏红、近处偏暖。"""
-        soft = self._soft
-        edges = soft._edges
-        appear = _smooth(_clamp((self._t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
-        if not edges or appear <= 0.001:
-            return
-
-        bob = 4.0 * math.sin(self._t * 0.9)
-        # 软版的枪走自己的平面投影，相机倾角是叠进模型旋转里的：这里照抄同一组角度，
-        # 再用 Ry(-yaw)·Rx(-pitch) 把相机折掉，剩下的可见朝向才与软件版一致
-        yaw = -0.30 + 0.95 * self._t + self._yaw - self._cam_yaw
-        pitch = 0.10 * math.sin(self._t * 0.5) + self._pitch + self._cam_pitch
-        place, _facing = _xform(
-            (("y", -self._cam_yaw), ("x", -self._cam_pitch), ("x", pitch), ("y", yaw)),
-            GUN_WORLD,
-            (GUN_X - (1.0 - _ease_out(appear)) * 160.0, GUN_Y - bob, GUN_Z))
-
-        _px, _py, depth = soft._project3((GUN_X, GUN_Y, GUN_Z))
-        alpha = appear * soft._depth_shade(depth)
-
-        # 逐顶点色在这台机器上接不通，改成按棱线中点深度分两批：近棱暖亮、远棱偏红
-        near, far = [], []
-        for start, end in edges:
-            a = place(start)
-            b = place(end)
-            target = near if (a[2] + b[2]) * 0.5 <= GUN_Z else far
-            target.extend((a[0], a[1], a[2], 0.5, 0.5))
-            target.extend((b[0], b[1], b[2], 0.5, 0.5))
-
-        program = self._program_tex
-        loc = self._loc_tex
-        self._begin_lit((0.0, 0.0, 0.0), alpha=alpha)
-        # 一层红晕 + 远近两层暖色线，叠出软件版那点全息发光
-        self._gl.glLineWidth(3.6)
-        program.setUniformValue(loc["u_tint"], QColor(192, 57, 43, int(255 * alpha * 0.30)))
-        for batch in (near, far):
-            self._draw(program, self._vao_tex, self._vbo_tex, batch, TEX_STRIDE, GL_LINES)
-        self._gl.glLineWidth(1.6)
-        program.setUniformValue(loc["u_tint"], QColor(240, 168, 120, int(255 * alpha)))
-        self._draw(program, self._vao_tex, self._vbo_tex, near, TEX_STRIDE, GL_LINES)
-        self._gl.glLineWidth(1.3)
-        program.setUniformValue(loc["u_tint"], QColor(181, 82, 58, int(255 * alpha * 0.95)))
-        self._draw(program, self._vao_tex, self._vbo_tex, far, TEX_STRIDE, GL_LINES)
-        self._gl.glLineWidth(1.0)
-        self._end_lit()
-
     def _begin_lit(self, color, far=None, alpha=1.0, anchor=(0.0, 0.0, 0.0),
                    span=1.0, normal=(0.0, 0.0, -1.0)):
         """几何体的公共状态。
@@ -867,6 +886,8 @@ class BootGLView(QOpenGLWidget):
         painter.setClipPath(clip)
 
         self._paint_gun_base(painter)
+        # 粒子枪：与启动页同款，叠层里直接调软件版的粒子绘制
+        self._soft._paint_gun_particles(painter, self._t, 1.0)
         self._soft._paint_hazard(painter, rect, self._t)
         self._soft._paint_chrome(painter, rect, self._t)
         painter.setClipping(False)
@@ -940,6 +961,8 @@ class BootGLView(QOpenGLWidget):
 
         soft = self._soft
         soft._t = self._t
+        soft._yaw = self._yaw
+        soft._pitch = self._pitch
         soft._model = None
         soft._paint_background(painter, rect, self._t)
         self._update_camera(self._t)
@@ -954,5 +977,5 @@ class BootGLView(QOpenGLWidget):
 
     def paint_push(self, painter, rect, progress):
         """过渡交给软件版重绘：两边构图本来就一致，这 0.8 秒里看不出来。"""
-        self._soft._t = self._t
+        self._sync_soft()
         self._soft.paint_push(painter, rect, progress)
