@@ -1,7 +1,7 @@
 """
 splash
-启动动画与授权入口：粒子从四面飞入、拼装成 3D 枪械，点击后进度条推进，
-走满后镜头前推进入主界面。
+启动动画与授权入口：粒子从四面飞入、拼装成 3D 枪械，落定后循环拆散成一团
+点云再重新聚拢，点击后镜头前推进入主界面。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -21,7 +21,9 @@ from src.ui import theme
 FRAME_IN = (1.10, 1.86)
 TITLE_IN = (1.72, 2.18)
 AUTH_IN = (2.10, 2.50)
-SCAN_START = 2.24
+# 扫描线：既是画面上那道扫过枪背的光带，也是拆散与换枪的节拍器——一条线一段动作，
+# 两条线一轮。起始时间比拼装完成晚一点，先让人看清拼好的枪。
+SCAN_START = 3.0
 SCAN_PERIOD = 2.9
 # 点击授权后：文字收拢淡出，左右箭头朝各自指向的方向相对飞出、溶掉，
 # 箭头散尽的瞬间即把镜头交给窗口前推过渡，不再变出进度条。
@@ -47,21 +49,25 @@ BUCKET_COLORS = (
     (250, 204, 166, 255),
 )
 BUCKET_WIDTHS = (1.3, 1.55, 1.85, 2.2, 2.6, 3.0)
-HOT = (250, 242, 232)
+# 最亮档取暖白而非纯白：重组完成那一下所有点都冲到最高亮度，纯白在暗底上会刺眼
+HOT = (248, 232, 208)
 
 # 授权行的箭头流动：每个字符相位错开，光块就从外侧往中间推。
 ARROW_FLOW = 1.25
 ARROW_LAG = 0.15
 PULSE_PERIOD = 1.7
 
-# 拼装落定后开始变形循环：转过去 → 变成狙击枪 → 转回来 → 变回步枪。
-MORPH_START = 2.6
-MORPH_CYCLE = 10.0
-MORPH_TURN = 0.40
-MORPH_TAIL = 0.055
-# 变形按枪身位置错峰：枪口先变、枪托后变。整团同时插值时，瞄准镜那几个
-# 槽位的点会叠成一团；拉开先后，同一时刻动的只是局部。
-MORPH_LAG = 0.16
+# 拼装落定后，拆散与换枪改由那条扫描线带节奏：第 1 条线从左扫到右，粒子跟着散开；
+# 第 2 条线再扫一遍，粒子收拢成另一把枪。两条线一轮，周期就是 2 × SCAN_PERIOD。
+BURST_TURNS = 1.0     # 一条线转半圈，两条线正好一圈
+BURST_TAIL = 0.055
+# 散开按枪身位置错峰：枪口先散、枪托后散，收拢时反过来。整团同时插值时，
+# 一千多个点一起位移，中途会糊成一团；拉开先后，同一时刻动的只是枪身一段。
+BURST_LAG = 0.16
+# 收拢的错峰：比散开小得多，归位时才像整团一起缓缓收成枪形
+BURST_GATHER_LAG = 0.06
+# 线扫到八成多时动作已经走完，剩下的一小段留给下一段起步，接缝处才不会顿一下
+BURST_FILL = 0.86
 
 # 待机页两侧的标尺：撑住枪周围的空白，与标题一起淡入。
 SCALE_INSET = 62.0
@@ -86,18 +92,36 @@ def _smooth(value):
     return value * value * (3.0 - 2.0 * value)
 
 
-def _shape_mix(t):
-    """返回（变形量, 转体量）。两者都是平滑脉冲，接缝处导数为零。
+def _smoother(value):
+    """五次缓动：两端的一阶、二阶导数都是零。
 
-    一个周期里：先转起来，转到一半开始变形，变成狙击枪后停一会，
-    再转回来、变回步枪。转体脉冲比变形脉冲宽，所以看起来是「转着转着变了」。
+    三次缓动在起止点上加速度会跳一下（速度虽连续，观感仍有一顿）；
+    散开与转动绑在同一条曲线上时，这点顿挫会被放大，所以这里用五次。
     """
-    if t < MORPH_START:
-        return 0.0, 0.0
-    phase = ((t - MORPH_START) % MORPH_CYCLE) / MORPH_CYCLE
-    mix = _smooth(_clamp((phase - 0.34) / 0.12)) * (1.0 - _smooth(_clamp((phase - 0.70) / 0.12)))
-    turn = _smooth(_clamp((phase - 0.18) / 0.16)) * (1.0 - _smooth(_clamp((phase - 0.78) / 0.16)))
-    return mix, turn
+    return value * value * value * (value * (value * 6.0 - 15.0) + 10.0)
+
+
+def _burst_mix(t):
+    """返回（散开量, 收拢量, 转体量, 是否换成另一把枪）。节奏直接挂在扫描线上。
+
+    第 1 条线从左扫到右，散开量跟着线的进度走；第 2 条线再扫一遍，收拢量走完，
+    落点接的是另一把枪。所以「线扫过去」与「枪散开／重聚」是同一次动作的两面，
+    线扫到哪、粒子就动到哪，不会有线在走而枪已经停住的割裂感。
+
+    转体量按半轮累加：一条线转半圈，两条线正好一圈，角速度也跟线的进度一致。
+    """
+    if t < SCAN_START:
+        return 0.0, 0.0, 0.0, False
+    elapsed = t - SCAN_START
+    line = int(elapsed // SCAN_PERIOD)
+    phase = (elapsed - line * SCAN_PERIOD) / SCAN_PERIOD
+    progress = _smoother(min(1.0, phase / BURST_FILL))
+    spin = BURST_TURNS * 0.5 * (line + progress)
+    # 每两条线一轮：第 1 条散开、第 2 条收拢成另一把；下一轮换成从新枪形散开
+    alt = (line // 2) % 2 == 1
+    if line % 2 == 0:
+        return progress, 0.0, spin, alt
+    return 1.0 - progress, progress, spin, alt
 
 
 def _halton(index, base):
@@ -219,7 +243,7 @@ RIFLE_BOXES = (
     (0.470, 0.520, -0.088, -0.050, -0.014, 0.014, 0.0),  # 前握把
 )
 
-# 狙击枪：总长压到与步枪相当（1.66m vs 1.59m），否则变形时整枪会「突然放大」。
+# 第二把枪：总长压到与步枪相当（1.66m vs 1.59m），否则粒子重组时整枪会「突然放大」。
 # 特征靠瞄准镜的锥度撑起来：目镜 + 镜筒 + 物镜罩三段直径依次变粗，
 # 中间由一根短镜座架在机匣上，看上去才是一支镜子而不是一块砖。
 SNIPER_BOXES = (
@@ -246,7 +270,7 @@ def _union_box(a, b):
 
 
 def _build_shape(boxes, splits):
-    """按槽位生成一团点。同一个随机种子，两把枪的第 k 个点落在对应位置上。"""
+    """按槽位生成一团点。同一个随机种子，每次建出来的点落在同一位置上。"""
     rng = random.Random(20261214)
     points = []
     for index, (x0, x1, y0, y1, z0, z1, shear) in enumerate(boxes):
@@ -274,17 +298,55 @@ def _build_shape(boxes, splits):
     return result
 
 
-def _build_guns():
-    """生成步枪与狙击枪两套点。点数必须一致，否则变形时对不上。"""
-    splits = []
-    for rifle, sniper, (_, edge) in zip(RIFLE_BOXES, SNIPER_BOXES, PART_SLOTS):
-        # 分配按两把枪的并集算：长的那把不至于稀，短的那把也不至于挤。
-        splits.append(_edge_split(_box_edges(*_union_box(rifle, sniper)), edge))
+def _union_splits():
+    """棱点分配按两把枪的并集算：长的那把不至于稀，短的那把也不至于挤。
 
+    两套点必须共用这一份分配表，点数才对得上、第 k 个点才能一一对应。
+    """
+    return [_edge_split(_box_edges(*_union_box(rifle, sniper)), edge)
+            for rifle, sniper, (_, edge) in zip(RIFLE_BOXES, SNIPER_BOXES, PART_SLOTS)]
+
+
+def _build_guns():
+    """生成步枪与狙击枪两套点。散开后要重组另一把枪，点数一致才接得上。"""
+    splits = _union_splits()
     rifle = _build_shape(RIFLE_BOXES, splits)
     sniper = _build_shape(SNIPER_BOXES, splits)
-    assert len(rifle) == len(sniper), "两把枪点数不一致，变形会错位"
+    assert len(rifle) == len(sniper), "两把枪点数不一致，重组会错位"
     return rifle, sniper
+
+
+def build_rifle_points():
+    """只取步枪那一套点：启动页与软件版自检页共用，形状与明暗档位才一致。"""
+    return _build_shape(RIFLE_BOXES, _union_splits())
+
+
+def _burst_offset(x, y, z, rng):
+    """一颗粒子炸散时的位移：径向与随机方向各占一半，再乘一个散开半径。
+
+    纯径向会让整团散成一个扁盘（枪本身就是根长条），纯随机又看不出是从哪儿散开的。
+    两者各掺一半，云是立体的，但还留着一丝枪形的余韵。深度方向（z）的权重压得
+    比另外两轴低：那一轴上是透视缩放，抖太狠时近处的点会被放大成一片光斑。
+    """
+    length = math.sqrt(x * x + y * y + z * z)
+    if length < 1e-4:
+        nx, ny, nz = 1.0, 0.0, 0.0
+    else:
+        nx, ny, nz = x / length, y / length, z / length
+    # 随机球面方向：均匀取 cos(phi) 才不会在两级堆点
+    theta = rng.uniform(0.0, math.tau)
+    cos_phi = rng.uniform(-1.0, 1.0)
+    sin_phi = math.sqrt(max(0.0, 1.0 - cos_phi * cos_phi))
+    nx = nx * 0.62 + sin_phi * math.cos(theta) * 0.78
+    ny = ny * 0.62 + sin_phi * math.sin(theta) * 0.78
+    nz = nz * 0.62 + cos_phi * 0.42
+    norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+    # 半径收在半个枪身长上下：再大就散成一屏星点，枪形在中途认不出来，
+    # 背后那道扫描线也会被淹没，「线扫过去把枪拆开」的因果关系就看不清了
+    spread = rng.uniform(0.24, 0.56)
+    if rng.random() < 0.10:
+        spread *= 1.5
+    return (nx / norm * spread, ny / norm * spread, nz / norm * spread)
 
 
 class SplashView(QWidget):
@@ -304,7 +366,9 @@ class SplashView(QWidget):
         self._built = False
         self._warmed = False
         self._points = []
+        self._alt_points = []
         self._deltas = []
+        self._shifts = []
         self._push_lags = []
         self._backdrop = None
         self._warp_streaks = None
@@ -388,10 +452,13 @@ class SplashView(QWidget):
         rifle, sniper = _build_guns()
 
         # 每个点记下「从哪来、到哪去、什么时候到」，全部在模型空间里插值，
-        # 这样拼装过程中整团点云跟着一起转，不会各转各的。
-        # 狙击枪的目标点只存相对步枪的偏移，变形时才用得上。
+        # 这样拼装、散开、收拢的整团点云都跟着一起转，不会各转各的。
+        # deltas 是炸散位移，shifts 是两把枪同名点之间的位移；收拢时点在
+        # 「云位置」与「另一把枪的落点」之间插值，重组完就是新枪形。
         points = []
+        alt_points = []
         deltas = []
+        shifts = []
         for (x, y, z, tone), (mx, my, mz, _tone) in zip(rifle, sniper):
             radius = rng.uniform(1.4, 3.2)
             theta = rng.uniform(0.0, math.tau)
@@ -400,12 +467,17 @@ class SplashView(QWidget):
                      math.sin(phi) * math.sin(theta) * radius * 0.72,
                      math.cos(phi) * radius)
             delay = rng.uniform(0.04, 0.52) + math.dist(start, (x, y, z)) * 0.05
-            # 末三个是变形尾迹的起点。不变形时它等于落点，尾迹长度为零，不画。
-            points.append((start[0], start[1], start[2], x, y, z,
-                           delay, rng.uniform(0.48, 0.78), tone, x, y, z))
-            deltas.append((mx - x, my - y, mz - z))
+            dur = rng.uniform(0.48, 0.78)
+            # 末三个是散开/收拢时的尾迹起点。成形后它等于落点，尾迹长度为零，不画。
+            points.append((start[0], start[1], start[2], x, y, z, delay, dur, tone, x, y, z))
+            alt_points.append((start[0], start[1], start[2], mx, my, mz,
+                               delay, dur, tone, mx, my, mz))
+            deltas.append(_burst_offset(x, y, z, rng))
+            shifts.append((mx - x, my - y, mz - z))
         self._points = points
+        self._alt_points = alt_points
         self._deltas = deltas
+        self._shifts = shifts
         # 前推时每个粒子的外扩相位：按固定模式错开，枪身才会散成流而不是整体缩放。
         self._push_lags = [((index * 37) % 19) / 18.0 for index in range(len(points))]
         self._build_warp_streaks()
@@ -482,8 +554,9 @@ class SplashView(QWidget):
             self._paint_grid(painter, rect)
             self._paint_glow(painter, rect)
 
-        self._paint_particles(painter, rect)
+        # 扫描线先画：它要沉在粒子后面，成为枪背影上那道推着枪拆解/重聚的背光
         self._paint_scanline(painter, rect)
+        self._paint_particles(painter, rect)
 
         frame_k = _clamp((self._t - FRAME_IN[0]) / (FRAME_IN[1] - FRAME_IN[0]))
         if frame_k > 0:
@@ -560,35 +633,99 @@ class SplashView(QWidget):
             painter.drawLine(QPointF(x - 4, mark), QPointF(x + direction * 17, mark))
 
     def _shape_points(self, t):
-        """返回（点位列表, 是否正处于变形, 转体量）。拼装完成后才按变形量加权。"""
-        mix, turn = _shape_mix(t)
-        if mix <= 0.0:
-            return self._points, False, turn
+        """返回（点位列表, 是否正在散开/收拢, 转体量, 散开量）。
 
-        # 变形中才需要重建目标点列表；不变形的帧照旧直接吃 _points，不多付一次开销。
-        # 末三个是尾迹起点：回看 MORPH_TAIL 秒，取同一颗粒子当时的位置。
+        位置公式统一写成「当前枪形 + 炸散位移 × 散开量 × (1-收拢量) + 换枪位移 × 收拢量」：
+        散到最大时只剩炸散位移（云），收拢到底时只剩换枪位移（另一把枪），中途是两者
+        的插值，所以从云到新枪形是一路连过去的，不会跳。
+        """
+        spread, gather, spin, alt = _burst_mix(t)
+        if spread <= 0.0 and gather <= 0.0:
+            return (self._alt_points if alt else self._points), False, spin, 0.0
+
+        # 散开/收拢中才需要重建点位；成形的那几秒照旧直接吃现成的那一套，不多付开销。
+        # 末三个是尾迹起点：回看 BURST_TAIL 秒，取同一颗粒子当时的位置。
         # 只回退位置、不回退姿态——转体本身整枪都在动，再给每个点拖一条尾，
         # 一千多个点会把画面糊成一片，而且那段帧率会掉到 50 出头。
-        prev = _shape_mix(t - MORPH_TAIL)[0]
-        morphing = abs(mix - prev) > 0.012
-        span = 1.0 - MORPH_LAG
+        prev_spread, prev_gather = _burst_mix(t - BURST_TAIL)[:2]
+        moving = (abs(spread - prev_spread) > 0.012
+                  or abs(gather - prev_gather) > 0.012)
+        span = 1.0 - BURST_LAG
+        inv = 1.0 / span
+        # 收拢的错峰比散开小得多：散开要「一段段拆下来」的层次，归位则要整体一起
+        # 缓缓收成枪形，分得太开反而像一堆零件各自乱飞
+        inv_g = 1.0 / (1.0 - BURST_GATHER_LAG)
+        # 悬停那几秒整团点云极轻微地胀缩一下，否则散开的云是一张死图。
+        breathe = 1.0 + 0.035 * math.sin(t * 1.3)
+        # 奇数轮从狙击枪散开、重组回步枪，位移取反即可
+        base = self._alt_points if alt else self._points
+        side = -1.0 if alt else 1.0
         points = []
-        for (sx, sy, sz, ax, ay, az, delay, dur, tone, _a, _b, _c), (dx, dy, dz) \
-                in zip(self._points, self._deltas):
-            # 枪口先变、枪托后变，同一时刻动的只是枪身一段。
-            lag = MORPH_LAG * _clamp((0.9 - ax) / 1.7)
-            m = _smooth(_clamp((mix - lag) / span))
-            p = _smooth(_clamp((prev - lag) / span))
-            points.append((sx, sy, sz,
-                           ax + dx * m, ay + dy * m, az + dz * m,
-                           delay, dur, tone,
-                           ax + dx * p, ay + dy * p, az + dz * p))
-        return points, morphing, turn
+        # 这段每帧要跑一千多次，_smooth/_clamp 的调用开销在这里是实打实的，内联掉
+        for (sx, sy, sz, ax, ay, az, delay, dur, tone, _a, _b, _c), (dx, dy, dz), \
+                (ox, oy, oz) in zip(base, self._deltas, self._shifts):
+            # 枪口先散、枪托后散，同一时刻动的只是枪身一段。
+            lag = BURST_LAG * (0.9 - ax) / 1.7
+            if lag < 0.0:
+                lag = 0.0
+            elif lag > BURST_LAG:
+                lag = BURST_LAG
+            glag = BURST_GATHER_LAG * (0.9 - ax) / 1.7
+            if glag < 0.0:
+                glag = 0.0
+            elif glag > BURST_GATHER_LAG:
+                glag = BURST_GATHER_LAG
 
-    def _pose_at(self, t, turn):
-        """返回（yaw, pitch）。拼装完成后改为小幅摆动，不做整圈自转。"""
+            v = (spread - lag) * inv
+            if v <= 0.0:
+                s = 0.0
+            elif v >= 1.0:
+                s = breathe
+            else:
+                s = v * v * (3.0 - 2.0 * v) * breathe
+
+            v = (gather - glag) * inv_g
+            if v <= 0.0:
+                g = 0.0
+            elif v >= 1.0:
+                g = 1.0
+            else:
+                g = v * v * (3.0 - 2.0 * v)
+
+            v = (prev_spread - lag) * inv
+            if v <= 0.0:
+                ps = 0.0
+            elif v >= 1.0:
+                ps = breathe
+            else:
+                ps = v * v * (3.0 - 2.0 * v) * breathe
+
+            v = (prev_gather - glag) * inv_g
+            if v <= 0.0:
+                pg = 0.0
+            elif v >= 1.0:
+                pg = 1.0
+            else:
+                pg = v * v * (3.0 - 2.0 * v)
+
+            # 散开项随收拢量退场，换枪项随收拢量进场，两者加起来位置才连得起来
+            k = s * (1.0 - g)
+            pk = ps * (1.0 - pg)
+            points.append((sx, sy, sz,
+                           ax + dx * k + ox * side * g,
+                           ay + dy * k + oy * side * g,
+                           az + dz * k + oz * side * g,
+                           delay, dur, tone,
+                           ax + dx * pk + ox * side * pg,
+                           ay + dy * pk + oy * side * pg,
+                           az + dz * pk + oz * side * pg))
+        return points, moving, spin, spread
+
+    def _pose_at(self, t, spin):
+        """返回（yaw, pitch）。拆散循环里整枪转满一圈，收拢完成时姿态回到原位。"""
         settle = _smooth(_clamp((t - 0.55) / 2.0))
-        yaw = -1.02 + 0.70 * settle + 0.132 * math.sin(t * 0.54) + MORPH_TURN * turn
+        yaw = (-1.02 + 0.70 * settle + 0.132 * math.sin(t * 0.54)
+               + math.tau * BURST_TURNS * spin)
         pitch = 0.22 - 0.06 * settle + 0.034 * math.sin(t * 0.35 + 1.1)
         return yaw, pitch
 
@@ -600,8 +737,8 @@ class SplashView(QWidget):
         cy = rect.center().y() - GUN_LIFT
         t = self._t
 
-        points, morphing, turn = self._shape_points(t)
-        yaw, pitch = self._pose_at(t, turn)
+        points, moving, spin, burst = self._shape_points(t)
+        yaw, pitch = self._pose_at(t, spin)
         ca, sa = math.cos(yaw), math.sin(yaw)
         cb, sb = math.cos(pitch), math.sin(pitch)
 
@@ -638,7 +775,11 @@ class SplashView(QWidget):
 
             depth = _clamp(0.5 + z2 * 0.9)
             bucket = int(depth * (len(BUCKET_COLORS) - 1) + 0.5)
-            level = int(_clamp(level_k * tone * fade) * 7.0 + 0.5)
+            # 散开时整团压暗一档：云散得越开越淡，收拢回枪形时才重新点亮，
+            # 这样「重组成形」的那一刻自己就是个高光。
+            # 亮度分成十档而不是七档：重组时亮度是从暗到亮连续爬升的，
+            # 档位少会在中途看出「一格一格跳」，多了才像一条渐变的坡
+            level = int(_clamp(level_k * tone * fade * (1.0 - 0.42 * burst)) * 9.0 + 0.5)
             key = (bucket, level, 1 if tone > 1.0 else 0)
 
             # 还在飞的粒子拉一条极短的尾迹。拖得太长会连成一片乱线，
@@ -674,10 +815,10 @@ class SplashView(QWidget):
                         dots[key] = poly
                     poly.append(QPointF(px, py))
 
-                # 变形尾迹：从上一刻的位置连到当前位置，长度就是这一小段时间里的位移。
-                # 隔一个点画一条——相邻点本来只差几个像素，尾迹会互相盖住，
+                # 散开/收拢的尾迹：从上一刻的位置连到当前位置，长度就是这一小段时间
+                # 里的位移。隔一个点画一条——相邻点本来只差几个像素，尾迹会互相盖住，
                 # 抽掉一半既省下近一半的投影开销，看着反而更清爽。
-                if morphing and not index & 1:
+                if moving and not index & 1:
                     gx1 = gx * ca - gz * sa
                     gz1 = gx * sa + gz * ca
                     gy2 = gy * cb - gz1 * sb
@@ -686,9 +827,10 @@ class SplashView(QWidget):
                     hx = cx + gx1 * gscale * BASE
                     hy = cy - gy2 * gscale * BASE
                     # 位移不足 5px 的不画：枪管、机匣几乎不动，叠起来像毛刷。
-                    # 超过 22px 的也不画：那是点重新配对造成的跳变，不是运动轨迹。
+                    # 炸散比原来那套变形快得多，上限放宽到 60px，否则最猛的那几帧
+                    # 整段尾迹都被判成「跳变」丢掉，云就散得没有速度感了。
                     dx2 = (hx - px) ** 2 + (hy - py) ** 2
-                    if 25.0 < dx2 < 484.0:
+                    if 25.0 < dx2 < 3600.0:
                         if not (max(px, hx) < left or min(px, hx) > right
                                 or max(py, hy) < top or min(py, hy) > bottom):
                             seg = trails.get(key + (1,))
@@ -700,21 +842,22 @@ class SplashView(QWidget):
                                                py + (hy - py) * 0.55))
                             seg.append(QPointF(px, py))
 
-        # 变形尾迹的 key 多一位，用来跟拼装尾迹分开：它得画得更细更淡。
+        # 散开尾迹的 key 多一位，用来跟拼装尾迹分开：它得画得更细更淡。
         # 一千多个点同时在动，尾迹一旦给足分量，整把枪就糊成一片笔触了。
         for key, seg in sorted(trails.items(), key=lambda item: item[0]):
             bucket, level, hot = key[0], key[1], key[2]
-            morph = len(key) > 3
+            scattered = len(key) > 3
             if level <= 0 or len(seg) < 2:
                 continue
-            ratio = level / 7.0
+            ratio = level / 9.0
             if hot:
                 r, g, b = HOT
-                alpha = int((140 if morph else 200) * ratio)
+                alpha = int((140 if scattered else 200) * ratio)
             else:
                 r, g, b, base_alpha = BUCKET_COLORS[bucket]
-                alpha = int(base_alpha * ratio * (0.50 if morph else 0.95))
-            pen = QPen(QColor(r, g, b, alpha), BUCKET_WIDTHS[bucket] * (0.45 if morph else 0.95))
+                alpha = int(base_alpha * ratio * (0.40 if scattered else 0.95))
+            pen = QPen(QColor(r, g, b, alpha),
+                       BUCKET_WIDTHS[bucket] * (0.38 if scattered else 0.95))
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -725,7 +868,7 @@ class SplashView(QWidget):
         for (bucket, level, hot), poly in sorted(dots.items(), key=lambda item: item[0]):
             if level <= 0:
                 continue
-            ratio = level / 7.0
+            ratio = level / 9.0
             if hot:
                 r, g, b = HOT
                 alpha = int(255 * ratio)
@@ -734,7 +877,9 @@ class SplashView(QWidget):
                 alpha = int(base_alpha * ratio)
             if alpha <= 2:
                 continue
-            width = BUCKET_WIDTHS[bucket] * (0.72 + 0.4 * ratio)
+            # 亮度只给一点点粗细：点一粗，重组时上千个点挤回枪形就成了斑块，
+            # 细一点才看得出「一颗颗归位」的过程
+            width = BUCKET_WIDTHS[bucket] * (0.58 + 0.18 * ratio)
 
             # 近处的点补一圈极淡的虚光，粒子才不是硬邦邦的圆点。
             # 拼装期间不画，那两秒里尾迹已经够密，虚光只是白烧帧。
@@ -749,10 +894,10 @@ class SplashView(QWidget):
             painter.setPen(pen)
             painter.drawPoints(poly)
 
-            # 最亮的那批点再压一颗硬芯。只有柔边的话，密集处会看着发虚，
-            # 加一层接近实色的细点，边缘就咬住了。
-            if bucket >= 4 and t > 2.15 and ratio > 0.55:
-                core = QPen(QColor(252, 240, 228, int(alpha * 0.82)), max(0.9, width * 0.42))
+            # 硬芯只留给最亮的那一小撮点：重组时上千个点全挤回枪形，密集处一片
+            # 接近纯白的硬点叠在一起就扎眼了。档位与透明度都收一档，边仍咬得住。
+            if bucket >= 5 and t > 2.15 and ratio > 0.82:
+                core = QPen(QColor(250, 228, 200, int(alpha * 0.52)), max(0.9, width * 0.36))
                 core.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(core)
                 painter.drawPoints(poly)
@@ -764,26 +909,27 @@ class SplashView(QWidget):
         cy = rect.center().y() - GUN_LIFT
         phase = ((self._t - SCAN_START) % SCAN_PERIOD) / SCAN_PERIOD
         x = cx - 268 + phase * 536
-        half = 104.0
+        half = 122.0
         strength = math.sin(phase * math.pi) ** 0.9
 
+        # 它沉在粒子后面，是一道背光：粒子密的地方会把它盖住一部分，所以给足亮度
         halo = QLinearGradient(x, cy - half, x, cy + half)
         halo.setColorAt(0.0, QColor(233, 172, 116, 0))
-        halo.setColorAt(0.5, QColor(233, 172, 116, int(14 * strength)))
+        halo.setColorAt(0.5, QColor(233, 172, 116, int(36 * strength)))
         halo.setColorAt(1.0, QColor(233, 172, 116, 0))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(halo)
-        painter.drawRect(QRectF(x - 9, cy - half, 18, half * 2))
+        painter.drawRect(QRectF(x - 17, cy - half, 34, half * 2))
 
         # 束状主体用填充而非渐变画笔描线，后者在 Qt 里是笔开销大的路径。
         beam = QLinearGradient(x, cy - half, x, cy + half)
         beam.setColorAt(0.0, QColor(240, 200, 160, 0))
-        beam.setColorAt(0.3, QColor(240, 200, 160, int(54 * strength)))
-        beam.setColorAt(0.5, QColor(252, 232, 208, int(104 * strength)))
-        beam.setColorAt(0.7, QColor(240, 200, 160, int(54 * strength)))
+        beam.setColorAt(0.3, QColor(240, 200, 160, int(96 * strength)))
+        beam.setColorAt(0.5, QColor(255, 238, 214, int(208 * strength)))
+        beam.setColorAt(0.7, QColor(240, 200, 160, int(96 * strength)))
         beam.setColorAt(1.0, QColor(240, 200, 160, 0))
         painter.setBrush(beam)
-        painter.drawRect(QRectF(x - 0.55, cy - half, 1.1, half * 2))
+        painter.drawRect(QRectF(x - 1.1, cy - half, 2.2, half * 2))
 
     def _paint_frame(self, painter, progress):
         eased = _ease_out(progress)
@@ -1195,8 +1341,8 @@ class SplashView(QWidget):
         if not self._points:
             return
 
-        points, _morphing, turn = self._shape_points(t)
-        base_yaw, base_pitch = self._pose_at(t, turn)
+        points, _moving, spin, _burst = self._shape_points(t)
+        base_yaw, base_pitch = self._pose_at(t, spin)
 
         prev_p = max(0.0, p - 0.065)
         prev_acc = prev_p ** 1.55
@@ -1259,7 +1405,7 @@ class SplashView(QWidget):
                 continue
             if bright > 1.0:
                 bright = 1.0
-            level = int(bright * 7.0 + 0.5)
+            level = int(bright * 9.0 + 0.5)
             if level <= 0:
                 continue
 
@@ -1314,7 +1460,7 @@ class SplashView(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         for (bucket, level, hot), poly in sorted(dots.items(), key=lambda item: item[0]):
-            ratio = level / 7.0
+            ratio = level / 9.0
             if hot:
                 r, g, b = HOT
                 alpha = int(255 * ratio)
@@ -1323,7 +1469,9 @@ class SplashView(QWidget):
                 alpha = int(base_alpha * ratio)
             if alpha <= 2:
                 continue
-            width = BUCKET_WIDTHS[bucket] * (0.72 + 0.4 * ratio)
+            # 亮度只给一点点粗细：点一粗，重组时上千个点挤回枪形就成了斑块，
+            # 细一点才看得出「一颗颗归位」的过程
+            width = BUCKET_WIDTHS[bucket] * (0.58 + 0.18 * ratio)
             if bucket >= 4:
                 pen = QPen(QColor(r, g, b, int(alpha * 0.10)), width * 2.2)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
