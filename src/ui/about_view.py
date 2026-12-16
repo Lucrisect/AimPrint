@@ -172,6 +172,17 @@ class AboutView(SettingsPage):
             painter.setPen(QColor(theme.TEXT))
             painter.drawText(QPointF(x0 + 18, baseline), tr(key))
 
+        # 素材署名：场馆 CC0 模型与手枪 CC BY 4.0 模型
+        painter.setFont(ui_font(11, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(x0, 478), tr("about.credits_label"))
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(x0, 486, right - x0, 150),
+                         int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft |
+                             Qt.AlignmentFlag.AlignTop),
+                         tr("about.credits"))
+
         # 更新区
         painter.setPen(QPen(QColor(theme.EDGE), 1))
         painter.drawLine(QPointF(x0, h - 200), QPointF(right, h - 200))
