@@ -344,3 +344,98 @@ class LinkButton(QWidget):
         painter.drawText(QRectF(self.rect()),
                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                          self._text)
+
+class ToggleSwitch(QWidget):
+    """开关：关闭时灰轨，开启时强调色轨道，滑块左右滑动。"""
+
+    toggled = Signal(bool)
+    SLIDE_MS = 150
+    WIDTH = 46
+    HEIGHT = 26
+
+    def __init__(self, checked=False, parent=None):
+        super().__init__(parent)
+        self._checked = bool(checked)
+        self._pos = 1.0 if self._checked else 0.0
+        self._hover = False
+        self._anim = None
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def isChecked(self):
+        return self._checked
+
+    def setChecked(self, checked):
+        checked = bool(checked)
+        if checked == self._checked:
+            return
+        self._checked = checked
+        target = 1.0 if checked else 0.0
+        if self._anim is not None:
+            anim = self._anim
+            self._anim = None
+            anim.stop()
+        if self.isVisible():
+            anim = QVariantAnimation(self)
+            anim.setStartValue(self._pos)
+            anim.setEndValue(target)
+            anim.setDuration(self.SLIDE_MS)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.valueChanged.connect(self._on_slide)
+            anim.finished.connect(self._finish_slide)
+            self._anim = anim
+            anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        else:
+            self._pos = target
+        self.update()
+
+    def _on_slide(self, value):
+        self._pos = float(value)
+        self.update()
+
+    def _finish_slide(self):
+        self._anim = None
+
+    def toggle(self):
+        self.setChecked(not self._checked)
+        self.toggled.emit(self._checked)
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and \
+                QRectF(self.rect()).contains(event.position()):
+            self.toggle()
+            event.accept()
+            return
+        event.ignore()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = rect.height() / 2.0
+
+        if self._checked:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.ACCENT_HI if self._hover else theme.ACCENT))
+        else:
+            painter.setPen(QPen(QColor(theme.ACCENT_HI if self._hover else theme.EDGE_HI), 1))
+            painter.setBrush(QColor(255, 255, 255, 8 if self._hover else 4))
+        painter.drawRoundedRect(rect, radius, radius)
+
+        margin = 3.0
+        x0 = rect.left() + radius
+        x1 = rect.right() - radius
+        cx = x0 + (x1 - x0) * self._pos
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(theme.TEXT if self._checked else theme.TEXT_DIM))
+        painter.drawEllipse(QPointF(cx, rect.center().y()),
+                            radius - margin, radius - margin)

@@ -12,6 +12,7 @@ from src.core import i18n, paths
 
 SECTION = "general"
 KEY_LANGUAGE = "language"
+KEY_SKIP_INTRO = "skip_intro"
 
 SECTION_CALIBRATION = "calibration"
 KEY_START_SENS = "start_sens"
@@ -44,6 +45,25 @@ def save_language(lang):
     if not parser.has_section(SECTION):
         parser.add_section(SECTION)
     parser.set(SECTION, KEY_LANGUAGE, lang)
+    paths.ensure_dirs()
+    with open(paths.config_file(), "w", encoding="utf-8") as fh:
+        parser.write(fh, space_around_delimiters=False)
+    return True
+
+
+def load_skip_intro():
+    """读取“跳过载入动画”开关；默认关闭。"""
+    parser = _read()
+    value = parser.get(SECTION, KEY_SKIP_INTRO, fallback="").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def save_skip_intro(enabled):
+    """写入“跳过载入动画”开关，保留文件里的其它项。"""
+    parser = _read()
+    if not parser.has_section(SECTION):
+        parser.add_section(SECTION)
+    parser.set(SECTION, KEY_SKIP_INTRO, "true" if enabled else "false")
     paths.ensure_dirs()
     with open(paths.config_file(), "w", encoding="utf-8") as fh:
         parser.write(fh, space_around_delimiters=False)
@@ -94,8 +114,16 @@ def save_calibration_start(sens, dpi=None):
 
 
 def ensure_config():
-    """首次启动时把默认语言落盘，保证 config.ini 存在。"""
+    """首次启动时把默认语言与开关默认值落盘，保证 config.ini 存在。"""
     path = paths.config_file()
     if not path.exists():
         save_language(load_language())
+    parser = _read()
+    if not parser.has_option(SECTION, KEY_SKIP_INTRO):
+        if not parser.has_section(SECTION):
+            parser.add_section(SECTION)
+        parser.set(SECTION, KEY_SKIP_INTRO, "false")
+        paths.ensure_dirs()
+        with open(path, "w", encoding="utf-8") as fh:
+            parser.write(fh, space_around_delimiters=False)
     return path

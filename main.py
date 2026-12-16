@@ -147,13 +147,17 @@ def main():
     window.stack.addWidget(update_view)
 
     def enter_boot():
+        # 设置里开了“跳过载入动画”：授权进度条走完后直接进主界面，不过开机自检
+        if settings.load_skip_intro():
+            enter_main(splash.paint_push)
+            return
         # 启动动画之后先过一段开机自检，同样用镜头前推过渡接上
         window.push_page(boot, splash.paint_push)
         QTimer.singleShot(int(PUSH_DURATION * 0.38), boot.start)
 
-    def enter_main():
+    def enter_main(push=None):
         # 主界面晚一拍入场：叠加层开始让开时它正在落位，而不是先摆好等揭幕
-        window.push_page(main_view, boot.paint_push)
+        window.push_page(main_view, push or boot.paint_push)
         QTimer.singleShot(int(PUSH_DURATION * 0.38), main_view.start)
 
     def open_main():
