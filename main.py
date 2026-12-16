@@ -9,20 +9,8 @@ import ctypes
 import os
 import sys
 
-from PySide6.QtCore import QTimer
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
-
 import config
 from config import APP_USER_MODEL_ID, APP_VERSION
-from src.core import i18n, paths, settings, updater
-from src.ui.about_view import AboutView
-from src.ui.boot_view import BootView
-from src.ui.frame import PUSH_DURATION, ShellWindow
-from src.ui.main_view import MainView
-from src.ui.settings_view import SettingsView
-from src.ui.splash import SplashView
-from src.ui.update_view import UpdateView
 
 WM_SETICON = 0x0080
 ICON_SMALL = 0
@@ -72,14 +60,34 @@ def set_taskbar_icon(window, icon_path):
     user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon)
 
 
+def is_compiled():
+    """是否由 Nuitka 打包运行：打包后没有 python 解释器，训练场只能复用自身 exe。"""
+    return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
+
+
+def range_command(sens):
+    """构造训练场进程：返回 (程序, 参数, 工作目录)。
+
+    Nuitka 打包后 sys.executable 指向包内并不存在的 python.exe，直接启动会报
+    “系统找不到指定的文件”；打包态要用当前 exe 本身（sys.argv[0]）。
+    """
+    args = ["--sens", f"{sens:.6g}"]
+    if is_compiled():
+        return os.path.abspath(sys.argv[0]), ["--range"] + args, None
+    root = os.path.dirname(os.path.abspath(__file__))
+    return sys.executable, ["-m", "src.range"] + args, root
+
+
 def make_boot():
     """开机自检页：默认走 GPU 渲染，环境变量关掉或 GL 起不来时回退软件版。"""
+    from src.ui.boot_gl import BootGLView
+    from src.ui.boot_view import BootView
+
     if os.environ.get("AIMPRINT_BOOT_GL", "1").strip() == "0":
         boot = BootView()
         print(f"[boot] 渲染路径：{boot.renderer_info()}（AIMPRINT_BOOT_GL=0）")
         return boot
     try:
-        from src.ui.boot_gl import BootGLView
         boot = BootGLView()
         print(f"[boot] 渲染路径：{boot.renderer_info()}")
         return boot
@@ -91,6 +99,25 @@ def make_boot():
 
 
 def main():
+    argv = sys.argv[1:]
+    if "--range" in argv:
+        # 训练场模式：不导入 Qt，直接把窗口交给 Panda3D
+        from src.range.launch import main as range_main
+        range_main([arg for arg in argv if arg != "--range"])
+        return
+
+    from PySide6.QtCore import QProcess, QTimer
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from src.core import i18n, paths, settings, updater
+    from src.ui.about_view import AboutView
+    from src.ui.frame import PUSH_DURATION, ShellWindow
+    from src.ui.main_view import MainView
+    from src.ui.settings_view import SettingsView
+    from src.ui.splash import SplashView
+    from src.ui.update_view import UpdateView
+
     set_app_user_model_id()
     paths.ensure_dirs()
     settings.ensure_config()
@@ -120,13 +147,17 @@ def main():
     window.stack.addWidget(update_view)
 
     def enter_boot():
+        # 设置里开了“跳过载入动画”：授权进度条走完后直接进主界面，不过开机自检
+        if settings.load_skip_intro():
+            enter_main(splash.paint_push)
+            return
         # 启动动画之后先过一段开机自检，同样用镜头前推过渡接上
         window.push_page(boot, splash.paint_push)
         QTimer.singleShot(int(PUSH_DURATION * 0.38), boot.start)
 
-    def enter_main():
+    def enter_main(push=None):
         # 主界面晚一拍入场：叠加层开始让开时它正在落位，而不是先摆好等揭幕
-        window.push_page(main_view, boot.paint_push)
+        window.push_page(main_view, push or boot.paint_push)
         QTimer.singleShot(int(PUSH_DURATION * 0.38), main_view.start)
 
     def open_main():
@@ -155,11 +186,54 @@ def main():
     def apply_language(lang):
         splash.refresh_texts()
         boot.refresh_texts()
-        main_view.update()
+        main_view.retranslate()
         settings_view.retranslate()
         about_view.retranslate()
         update_view.retranslate()
         window.update()
+
+    range_proc = None
+
+    def restore_window():
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def on_range_failed(proc):
+        nonlocal range_proc
+        if proc is range_proc:
+            range_proc = None
+        restore_window()
+        main_view.show_notice("home.notice_launch_failed")
+
+    def on_range_finished(proc, code, status):
+        nonlocal range_proc
+        if proc is not range_proc:
+            return
+        range_proc = None
+        restore_window()
+        crashed = status == QProcess.ExitStatus.CrashExit or code != 0
+        if crashed:
+            main_view.show_notice("home.notice_launch_failed")
+
+    def start_range():
+        # 另起进程进入全屏靶场，主窗口先让开；靶场退出后恢复
+        nonlocal range_proc
+        if range_proc is not None and range_proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        sens, _dpi = settings.load_calibration_start()
+        program, args, workdir = range_command(sens)
+        proc = QProcess(window)
+        if workdir:
+            proc.setWorkingDirectory(workdir)
+        proc.finished.connect(lambda c, st: on_range_finished(proc, c, st))
+        proc.errorOccurred.connect(
+            lambda err: on_range_failed(proc)
+            if err == QProcess.ProcessError.FailedToStart else None)
+        range_proc = proc
+        main_view.show_notice(None)
+        window.hide()
+        proc.start(program, args)
 
     def on_section_requested(source, key):
         if source is settings_view and key == "about":
@@ -170,6 +244,7 @@ def main():
     splash.granted.connect(enter_boot)
     boot.finished.connect(enter_main)
     main_view.settings_requested.connect(open_settings)
+    main_view.range_requested.connect(start_range)
     settings_view.back_requested.connect(open_main)
     about_view.back_requested.connect(open_main)
     about_view.update_requested.connect(open_update)

@@ -1,6 +1,6 @@
 """
 settings_view
-设置页·常规：提供语言偏好切换（跟随系统 / 简体中文 / English），与“关于”页同级并列。
+设置页·常规：语言偏好切换（跟随系统 / 简体中文 / English）与“跳过载入动画”开关，与“关于”页同级并列。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -12,7 +12,7 @@ from src.core import i18n, settings
 from src.core.i18n import tr
 from src.ui import theme
 from src.ui.settings_base import CONTENT_PAD, SettingsPage
-from src.ui.widgets import SegmentedControl, ui_font
+from src.ui.widgets import SegmentedControl, ToggleSwitch, ui_font
 
 
 class SettingsView(SettingsPage):
@@ -25,6 +25,9 @@ class SettingsView(SettingsPage):
 
         self.language_control = SegmentedControl(self._language_options(), self)
         self.language_control.changed.connect(self._choose)
+
+        self.skip_control = ToggleSwitch(settings.load_skip_intro(), self)
+        self.skip_control.toggled.connect(self._toggle_skip)
 
         self._sync_language()
 
@@ -50,6 +53,9 @@ class SettingsView(SettingsPage):
         self.language_control.setOptions(self._language_options())
         self.language_control.setCurrent(i18n.get_preference())
 
+    def _toggle_skip(self, enabled):
+        settings.save_skip_intro(bool(enabled))
+
     def retranslate(self):
         super().retranslate()
         self._sync_language()
@@ -59,6 +65,8 @@ class SettingsView(SettingsPage):
         x0 = CONTENT_PAD + self.content_rect().left()
         row_w = min(420, max(240, w - int(x0) - CONTENT_PAD))
         self.language_control.setGeometry(int(x0), 216, row_w, 46)
+        self.skip_control.setGeometry(int(x0) + row_w - self.skip_control.width(), 287,
+                                      self.skip_control.width(), self.skip_control.height())
         super().resizeEvent(event)
 
     def _paint_content(self, painter, area):
@@ -72,3 +80,11 @@ class SettingsView(SettingsPage):
         painter.setFont(ui_font(11))
         painter.setPen(QColor(theme.TEXT_DIM))
         painter.drawText(QPointF(x0, 202), tr("settings.language_hint"))
+
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(x0, 304), tr("settings.skip_intro"))
+
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(x0, 326), tr("settings.skip_intro_hint"))

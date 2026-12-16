@@ -1,6 +1,8 @@
 """
 main_view
-主界面骨架：左侧导航与内容占位，暂不接任何业务逻辑。
+主界面：左侧导航 + 内容区。首屏是标定入口（起点灵敏度、当前基准、最近结果），
+第二页是靶场入口（进入独立运行的全屏 3D 射击场），其余两项暂为占位；
+进场时从镜头推近处落位。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -8,14 +10,16 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 import math
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QElapsedTimer,
-                            QPointF, QRectF, Qt, QTimer, QVariantAnimation,
-                            Signal)
-from PySide6.QtGui import (QColor, QFont, QPainter, QPainterPath, QPen,
-                           QRadialGradient)
-from PySide6.QtWidgets import QWidget
+                            QLocale, QPointF, QRectF, Qt, QTimer,
+                            QVariantAnimation, Signal)
+from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
+                           QPainter, QPainterPath, QPen, QRadialGradient)
+from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
+from src.core import settings
 from src.core.i18n import tr
 from src.ui import theme
+from src.ui.widgets import LinkButton, RowButton, ui_font
 
 RAIL_W = 76
 STEP = 0.016
@@ -30,12 +34,80 @@ NAV_TOP = 92
 NAV_GAP = 58
 SWITCH_SHIFT = 30
 SWITCH_MS = 200
+NAV_KEYS = ("home.nav_calibration", "home.nav_range",
+            "home.nav_records", "home.nav_convert")
+
+# 首屏纵向节奏（px，窗口内容区坐标）
+BODY_TOP = 120
+PAGE_PAD = 34
+LEFT_COL_W = 470
+COL_GAP = 40
+TITLE_Y = 176
+DESC_Y = 190
+LABEL_Y = 246
+SENS_TOP = 258
+INPUT_H = 46
+SENS_W = 220
+DPI_TOGGLE_Y = 308
+DPI_LABEL_Y = 362
+DPI_TOP = 372
+DPI_W = 160
+BTN_W = 200
+BTN_CLOSED_Y = 350
+BTN_OPEN_Y = 438
+RANGE_BTN_Y = 258
+PANEL_TOP = 146
+PANEL_H = 316
+RECENT_Y = 540
+ERROR_COLOR = "#d0654a"
+
+_INPUT_QSS = f"""
+QLineEdit {{
+    background: rgba(255, 255, 255, 6);
+    border: 1px solid {theme.EDGE_HI};
+    border-radius: 10px;
+    padding: 0 14px;
+    color: {theme.TEXT};
+    font-family: "{theme.FONT_MONO}", "{theme.FONT_UI}";
+    font-size: 16px;
+    selection-background-color: {theme.ACCENT};
+    selection-color: #0b0c0e;
+}}
+QLineEdit:hover {{ border-color: {theme.TEXT_DIM}; }}
+QLineEdit:focus {{ border-color: {theme.ACCENT}; background: rgba(255, 255, 255, 10); }}
+QLineEdit[error="true"] {{ border-color: {ERROR_COLOR}; }}
+"""
+
+
+def _mono_font(size, weight=QFont.Weight.Normal):
+    font = QFont()
+    font.setFamilies([theme.FONT_MONO, theme.FONT_UI])
+    font.setPixelSize(size)
+    font.setWeight(weight)
+    return font
+
+
+def _format_sens(value):
+    """起点灵敏度：至少两位小数，最多四位。"""
+    text = ("%.4f" % value).rstrip("0").rstrip(".")
+    if "." not in text:
+        return text + ".00"
+    whole, frac = text.split(".", 1)
+    return f"{whole}.{frac.ljust(2, '0')}"
+
+
+def _format_dpi(value):
+    if abs(value - round(value)) < 1e-6:
+        return f"{value:.0f}"
+    return ("%.4f" % value).rstrip("0").rstrip(".")
 
 
 class MainView(QWidget):
-    """主界面：左侧竖排导航 + 中间内容区，进场时从镜头推近处落位。"""
+    """主界面：左侧竖排导航 + 内容区，进场时从镜头推近处落位。"""
 
     settings_requested = Signal()
+    calibration_requested = Signal(float, object)
+    range_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -47,15 +119,253 @@ class MainView(QWidget):
         self._active = 0
         self._switch_anim = None
         self._switch_value = None
+        self._switch_prev = 0
+        self._notice_key = None
         self._clock = QElapsedTimer()
         self._last = 0.0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
+        self._build_home()
+        self._build_range_page()
+
+    # ---------- 首屏控件 ----------
+
+    def _build_home(self):
+        """标定入口的输入控件：装进独立容器，便于随页面切换一起位移淡出。"""
+        self._home = QWidget(self)
+        self._home.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._home.hide()
+
+        sens, dpi = settings.load_calibration_start()
+        self._dpi_open = dpi is not None
+
+        self._sens_edit = self._make_edit("2.00")
+        self._sens_edit.setText(_format_sens(sens))
+        self._dpi_edit = self._make_edit("800")
+        if dpi is not None:
+            self._dpi_edit.setText(_format_dpi(dpi))
+        self._dpi_edit.setVisible(self._dpi_open)
+
+        self._dpi_link = LinkButton(
+            tr("home.dpi_hide" if self._dpi_open else "home.dpi_show"),
+            self._home, muted=True, size=12)
+        self._dpi_link.clicked.connect(self._toggle_dpi)
+
+        self._start_btn = RowButton(tr("home.start"), self._home,
+                                    accent=True, center=True)
+        self._start_btn.clicked.connect(self._submit)
+
+        for edit in (self._sens_edit, self._dpi_edit):
+            edit.returnPressed.connect(self._submit)
+            edit.textEdited.connect(self._on_edit)
+
+        self._layout_home()
+
+    def _build_range_page(self):
+        """靶场入口的控件容器：只承载进入按钮，标题与说明由自绘内容给出。"""
+        self._range_page = QWidget(self)
+        self._range_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._range_page.hide()
+
+        self._enter_btn = RowButton(tr("range.enter"), self._range_page,
+                                    accent=True, center=True)
+        self._enter_btn.clicked.connect(self.range_requested.emit)
+
+        self._layout_home()
+
+    def _make_edit(self, placeholder):
+        edit = QLineEdit(self._home)
+        edit.setPlaceholderText(placeholder)
+        edit.setStyleSheet(_INPUT_QSS)
+        edit.setMaxLength(12)
+        validator = QDoubleValidator(0.0, 100000.0, 4, edit)
+        validator.setNotation(QDoubleValidator.Notation.StandardNotation)
+        validator.setLocale(QLocale.c())
+        edit.setValidator(validator)
+        return edit
+
+    def retranslate(self):
+        self._dpi_link.setText(tr("home.dpi_hide" if self._dpi_open else "home.dpi_show"))
+        self._start_btn.setText(tr("home.start"))
+        self._enter_btn.setText(tr("range.enter"))
+        self._layout_home()
+        self.update()
+
+    def _home_metrics(self):
+        w = self.width()
+        x0 = RAIL_W + PAGE_PAD
+        right = w - PAGE_PAD
+        panel_x = x0 + LEFT_COL_W + COL_GAP
+        btn_y = BTN_OPEN_Y if self._dpi_open else BTN_CLOSED_Y
+        return {
+            "x0": x0,
+            "right": right,
+            "panel_x": panel_x,
+            "panel_w": max(260, right - panel_x),
+            "btn_y": btn_y,
+            "hint_y": btn_y + INPUT_H + 28,
+        }
+
+    def _layout_home(self):
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        ox, oy = RAIL_W, BODY_TOP
+        self._home.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
+        m = self._home_metrics()
+
+        def place(widget, x, y, width, height):
+            widget.setGeometry(int(x - ox), int(y - oy), int(width), int(height))
+
+        place(self._sens_edit, m["x0"], SENS_TOP, SENS_W, INPUT_H)
+        self._dpi_link.move(int(m["x0"] - ox), int(DPI_TOGGLE_Y - oy))
+        place(self._dpi_edit, m["x0"], DPI_TOP, DPI_W, INPUT_H)
+        place(self._start_btn, m["x0"], m["btn_y"], BTN_W, INPUT_H)
+        if hasattr(self, "_range_page"):
+            self._range_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
+            self._enter_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN_Y - oy),
+                                        BTN_W, INPUT_H)
+        self._sync_home_state()
+
+    def _toggle_dpi(self):
+        self._dpi_open = not self._dpi_open
+        self._dpi_link.setText(tr("home.dpi_hide" if self._dpi_open else "home.dpi_show"))
+        self._dpi_edit.setVisible(self._dpi_open)
+        self._notice_key = None
+        self._set_field_error(self._dpi_edit, False)
+        self._layout_home()
+        self.update()
+
+    def _on_edit(self, _text):
+        self._notice_key = None
+        self._set_field_error(self._sens_edit, False)
+        self._set_field_error(self._dpi_edit, False)
+        self.update()
+
+    @staticmethod
+    def _set_field_error(edit, error):
+        error = bool(error)
+        if bool(edit.property("error")) == error:
+            return
+        edit.setProperty("error", error)
+        edit.style().unpolish(edit)
+        edit.style().polish(edit)
+        edit.update()
+
+    def show_notice(self, key):
+        """在流程提示那一行显示一条文案（键名，随语言切换）。"""
+        self._notice_key = key
+        self.update()
+
+    def _submit(self):
+        try:
+            sens = float(self._sens_edit.text().strip())
+        except ValueError:
+            sens = None
+        sens_ok = sens is not None and math.isfinite(sens) and sens > 0
+
+        dpi_text = self._dpi_edit.text().strip() if self._dpi_open else ""
+        dpi = None
+        dpi_ok = True
+        if dpi_text:
+            try:
+                parsed = float(dpi_text)
+            except ValueError:
+                parsed = None
+            dpi_ok = parsed is not None and math.isfinite(parsed) and parsed > 0
+            dpi = parsed if dpi_ok else None
+
+        self._set_field_error(self._sens_edit, not sens_ok)
+        self._set_field_error(self._dpi_edit, not dpi_ok)
+        if not sens_ok:
+            self._notice_key = "home.error_sens"
+            self.update()
+            return
+        if not dpi_ok:
+            self._notice_key = "home.error_dpi"
+            self.update()
+            return
+
+        settings.save_calibration_start(sens, dpi)
+        self._notice_key = "home.calib_pending"
+        self.update()
+        self.calibration_requested.emit(sens, dpi)
+
+    def _load_baseline(self):
+        """最近一次标定结果；标定引擎接入后从本地数据读取，目前尚无数据。"""
+        return None
+
+    # ---------- 首屏显隐与动画 ----------
+
+    def _page_widgets(self):
+        widgets = [(0, self._home)]
+        page = getattr(self, "_range_page", None)
+        if page is not None:
+            widgets.append((1, page))
+        return widgets
+
+    def _set_page_motion(self, widget, dx, dy, alpha):
+        """把某页的控件容器整体移到 (dx, dy) 并设置透明度；透明度为 0 时直接隐藏。"""
+        if alpha <= 0.002:
+            if widget.isVisible():
+                widget.hide()
+            return
+        effect = widget.graphicsEffect()
+        if alpha >= 0.998:
+            if effect is not None:
+                widget.setGraphicsEffect(None)
+            widget.move(int(round(RAIL_W + dx)), int(round(BODY_TOP + dy)))
+        else:
+            if not isinstance(effect, QGraphicsOpacityEffect):
+                effect = QGraphicsOpacityEffect(widget)
+                widget.setGraphicsEffect(effect)
+            effect.setOpacity(float(alpha))
+            widget.move(int(round(RAIL_W + dx)), int(round(BODY_TOP + dy)))
+        if not widget.isVisible():
+            widget.show()
+            widget.raise_()
+
+    def _sync_home_state(self):
+        """让各页控件容器跟上入场动画与页面切换：位移和透明度与自绘内容一致。"""
+        if not hasattr(self, "_home"):
+            return
+        raw = min(1.0, self._t / APPEAR_DUR) if APPEAR_DUR else 1.0
+        progress = raw * raw * (3.0 - 2.0 * raw)
+        value = self._switch_value
+        if value is None:
+            for index, widget in self._page_widgets():
+                if index == self._active:
+                    self._set_page_motion(widget, 0.0,
+                                          APPEAR_LIFT * (1.0 - progress), progress)
+                else:
+                    self._set_page_motion(widget, 0.0, 0.0, 0.0)
+            return
+        if value <= 1.0:
+            t = 1.0 - (1.0 - value) ** 3
+            for index, widget in self._page_widgets():
+                if index == self._switch_prev:
+                    self._set_page_motion(widget, -SWITCH_SHIFT * t, 0.0, 1.0 - t)
+                else:
+                    self._set_page_motion(widget, 0.0, 0.0, 0.0)
+        else:
+            t = 1.0 - (1.0 - (value - 1.0)) ** 3
+            for index, widget in self._page_widgets():
+                if index == self._active:
+                    self._set_page_motion(widget, SWITCH_SHIFT * (1.0 - t), 0.0, t)
+                else:
+                    self._set_page_motion(widget, 0.0, 0.0, 0.0)
+
+    def resizeEvent(self, event):
+        self._layout_home()
+        super().resizeEvent(event)
+
+    # ---------- 入场动画 ----------
 
     def start(self):
         self._t = 0.0
         self._clock.restart()
         self._last = 0.0
+        self._sync_home_state()
         self._timer.start(int(STEP * 1000))
 
     def _tick(self):
@@ -67,6 +377,7 @@ class MainView(QWidget):
         if self._t >= APPEAR_DUR:
             self._t = APPEAR_DUR
             self._timer.stop()
+        self._sync_home_state()
         self.update()
 
     def paintEvent(self, event):
@@ -144,6 +455,8 @@ class MainView(QWidget):
         painter.drawRect(rect)
         painter.restore()
 
+    # ---------- 左侧栏 ----------
+
     def _nav_rect(self, index):
         """左栏顶部四个导航项的命中区。"""
         cy = NAV_TOP + index * NAV_GAP
@@ -172,7 +485,7 @@ class MainView(QWidget):
                 painter.setBrush(QColor(255, 255, 255, 10))
                 painter.drawRoundedRect(box, 10, 10)
                 painter.setBrush(QColor(theme.ACCENT))
-                painter.drawRoundedRect(QRectF(rect.left() + 14, cy - 11, 2.5, 22), 1.2, 1.2)
+                painter.drawRoundedRect(QRectF(rect.left() + 14, cy - 15, 2.5, 30), 1.2, 1.2)
             elif hover:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(255, 255, 255, 6))
@@ -182,7 +495,13 @@ class MainView(QWidget):
                            (theme.TEXT if hover else theme.TEXT_DIM))
             painter.setPen(QPen(color, 1.4))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            self._paint_icon(painter, index, QPointF(center_x, cy), color)
+            self._paint_icon(painter, index, QPointF(center_x, cy - 6), color)
+
+            painter.setFont(ui_font(10, QFont.Weight.Medium))
+            painter.setPen(QColor(theme.ACCENT_HI if active else
+                                  (theme.TEXT if hover else theme.TEXT_FAINT)))
+            painter.drawText(QRectF(rect.left(), cy + 6, RAIL_W, 14),
+                             Qt.AlignmentFlag.AlignCenter, tr(NAV_KEYS[index]))
 
     def _settings_rect(self):
         """左栏底部的设置按钮命中区。"""
@@ -258,6 +577,8 @@ class MainView(QWidget):
             painter.setBrush(color)
             painter.drawEllipse(center, 2.2, 2.2)
 
+    # ---------- 顶部标题 ----------
+
     def _paint_header(self, painter, rect):
         font = QFont()
         font.setFamilies([theme.FONT_UI, "Microsoft YaHei"])
@@ -279,57 +600,233 @@ class MainView(QWidget):
         painter.drawLine(QPointF(rect.left() + RAIL_W + 34, rect.top() + 96),
                          QPointF(rect.right() - 34, rect.top() + 96))
 
+    # ---------- 内容区 ----------
+
     def _paint_body(self, painter, rect):
-        area = QRectF(rect.left() + RAIL_W, rect.top() + 120,
-                      rect.width() - RAIL_W, rect.height() - 120)
+        area = QRectF(rect.left() + RAIL_W, rect.top() + BODY_TOP,
+                      rect.width() - RAIL_W, rect.height() - BODY_TOP)
         value = self._switch_value
         if value is None:
-            self._paint_body_content(painter, area, 0.0, 1.0)
+            self._paint_body_content(painter, area, 0.0, 1.0, self._active)
             return
 
         painter.save()
         painter.setClipRect(area)
         if value <= 1.0:
             t = 1.0 - (1.0 - value) ** 3
-            self._paint_body_content(painter, area, -SWITCH_SHIFT * t, 1.0 - t)
+            self._paint_body_content(painter, area, -SWITCH_SHIFT * t, 1.0 - t,
+                                     self._switch_prev)
         else:
             t = 1.0 - (1.0 - (value - 1.0)) ** 3
-            self._paint_body_content(painter, area, SWITCH_SHIFT * (1.0 - t), t)
+            self._paint_body_content(painter, area, SWITCH_SHIFT * (1.0 - t), t,
+                                     self._active)
         painter.restore()
 
-    def _paint_body_content(self, painter, area, dx, alpha):
-        """绘制当前页面占位内容；dx 为切换位移，alpha 为切换透明度。"""
+    def _paint_body_content(self, painter, area, dx, alpha, page):
+        """绘制某页内容；dx 为切换位移，alpha 为切换透明度。"""
         if alpha <= 0.0:
             return
+        painter.save()
         painter.setOpacity(painter.opacity() * alpha)
-        center = area.center() + QPointF(dx, 0)
+        painter.translate(dx, 0.0)
+        if page == 0:
+            self._paint_home(painter, area)
+        elif page == 1:
+            self._paint_range(painter, area)
+        else:
+            self._paint_pending(painter, area, page)
+        painter.restore()
 
-        font = QFont()
-        font.setFamilies([theme.FONT_UI, "Microsoft YaHei"])
-        font.setPixelSize(15)
-        painter.setFont(font)
+    def _paint_home(self, painter, area):
+        """标定入口页：左列起点输入（控件由容器承载），右列当前基准与底部最近结果。"""
+        m = self._home_metrics()
+        x0, right = m["x0"], m["right"]
+
+        painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, TITLE_Y), tr("home.title"))
+
+        painter.setFont(ui_font(12))
         painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QRectF(area.left() + dx, center.y() - 26, area.width(), 24),
-                         Qt.AlignmentFlag.AlignCenter, tr("main_view.placeholder_title"))
+        desc_rect = QRectF(x0, DESC_Y, m["panel_x"] - x0 - 32, 44)
+        painter.drawText(desc_rect,
+                         Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
+                         | Qt.AlignmentFlag.AlignTop, tr("home.subtitle"))
 
-        small = QFont()
-        small.setFamilies([theme.FONT_UI, "Microsoft YaHei"])
-        small.setPixelSize(12)
-        painter.setFont(small)
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, LABEL_Y), tr("home.start_label"))
+
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_FAINT))
+        painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28),
+                         tr("home.start_hint"))
+
+        if self._dpi_open:
+            painter.setFont(ui_font(12, QFont.Weight.DemiBold))
+            painter.setPen(QColor(theme.TEXT))
+            painter.drawText(QPointF(x0, DPI_LABEL_Y), tr("home.dpi_label"))
+
+        if self._notice_key:
+            key = self._notice_key
+            color = QColor(ERROR_COLOR if key.startswith("home.error") else theme.ACCENT_HI)
+            text = tr(key)
+        else:
+            color = QColor(theme.TEXT_FAINT)
+            text = tr("home.flow")
+        painter.setFont(ui_font(11))
+        painter.setPen(color)
+        painter.drawText(QPointF(x0, m["hint_y"]), text)
+
+        self._paint_baseline(painter, QRectF(m["panel_x"], PANEL_TOP, m["panel_w"], PANEL_H))
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(x0, RECENT_Y), QPointF(right, RECENT_Y))
+
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(x0, RECENT_Y + 30), tr("home.recent"))
+
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(x0, RECENT_Y + 58), tr("home.recent_empty"))
+
+    def _paint_baseline(self, painter, panel):
+        """右侧当前基准面板：读数 + 等价换算 + 上次标定。"""
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.setBrush(QColor(255, 255, 255, 4))
+        painter.drawRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+
+        left = panel.left() + 26
+        right = panel.right() - 26
+        top = panel.top()
+        data = self._load_baseline()
+        counts = data.get("counts") if data else None
+        has_data = counts is not None
+
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(left, top + 42), tr("home.baseline"))
+
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(left, top + 28, right - left, 18),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                         tr("home.calibrated" if has_data else "home.uncalibrated"))
+
+        number_text = f"{counts:.0f}" if has_data else "—"
+        number_font = _mono_font(40, QFont.Weight.DemiBold)
+        painter.setFont(number_font)
+        painter.setPen(QColor(theme.TEXT if has_data else theme.TEXT_DIM))
+        number_base = top + 122
+        painter.drawText(QPointF(left, number_base), number_text)
+        number_w = QFontMetrics(number_font).horizontalAdvance(number_text)
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(left + number_w + 10, number_base), tr("home.counts_unit"))
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(left, top + 152), QPointF(right, top + 152))
+
+        sens = data.get("sens") if data else None
+        self._paint_baseline_row(painter, left, right, top + 186,
+                                 tr("home.equiv_sens"),
+                                 _format_sens(sens) if sens is not None else "—",
+                                 muted=sens is None)
+
+        cm = data.get("cm360") if data else None
+        if cm is not None:
+            cm_text, cm_muted = f"{cm:.2f}", False
+        elif data:
+            cm_text, cm_muted = tr("home.cm360_need_dpi"), True
+        else:
+            cm_text, cm_muted = "—", True
+        self._paint_baseline_row(painter, left, right, top + 222,
+                                 tr("home.cm360"), cm_text, muted=cm_muted)
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(left, top + 246), QPointF(right, top + 246))
+
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(left, top + 280), tr("home.last_calibration"))
+        last = data.get("last") if data else None
+        painter.setFont(_mono_font(12, QFont.Weight.DemiBold))
+        painter.setPen(QColor(theme.TEXT_DIM if not last else theme.TEXT))
+        painter.drawText(QRectF(left, top + 264, right - left, 20),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                         last or tr("home.no_record"))
+
+    @staticmethod
+    def _paint_baseline_row(painter, left, right, baseline_y, label, value, muted=True):
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(left, baseline_y), label)
+        painter.setFont(_mono_font(14, QFont.Weight.DemiBold))
+        painter.setPen(QColor(theme.TEXT_DIM if muted else theme.TEXT))
+        painter.drawText(QRectF(left, baseline_y - 16, right - left, 20),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                         value)
+
+    def _paint_range(self, painter, area):
+        """靶场入口页：标题与说明自绘，进入按钮由 _range_page 容器承载。"""
+        x0 = RAIL_W + PAGE_PAD
+
+        painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, TITLE_Y), tr("range.title"))
+
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(x0, DESC_Y, 560, 48),
+                         Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
+                         | Qt.AlignmentFlag.AlignTop, tr("range.subtitle"))
+
+        if self._notice_key:
+            key = self._notice_key
+            color = QColor(ERROR_COLOR if key.startswith("home.error") else theme.ACCENT_HI)
+            text = tr(key)
+        else:
+            color = QColor(theme.TEXT_FAINT)
+            sens, _dpi = settings.load_calibration_start()
+            text = tr("range.sens_hint", sens=_format_sens(sens))
+        painter.setFont(ui_font(11))
+        painter.setPen(color)
+        painter.drawText(QPointF(x0, RANGE_BTN_Y + INPUT_H + 28), text)
+
+    def _paint_pending(self, painter, area, page):
+        """记录与换算两个导航页的占位内容，接入对应功能后逐个替换。"""
+        keys = {
+            2: ("home.records_pending_title", "home.records_pending_desc"),
+            3: ("home.convert_pending_title", "home.convert_pending_desc"),
+        }
+        title_key, desc_key = keys.get(page, keys[2])
+        center = area.center()
+
+        painter.setFont(ui_font(15))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(area.left(), center.y() - 26, area.width(), 24),
+                         Qt.AlignmentFlag.AlignCenter, tr(title_key))
+
+        painter.setFont(ui_font(12))
         painter.setPen(QColor(93, 99, 109))
-        painter.drawText(QRectF(area.left() + dx, center.y() + 2, area.width(), 22),
-                         Qt.AlignmentFlag.AlignCenter, tr("main_view.placeholder_desc"))
+        painter.drawText(QRectF(area.left(), center.y() + 2, area.width(), 22),
+                         Qt.AlignmentFlag.AlignCenter, tr(desc_key))
 
         painter.setPen(QPen(QColor(theme.ACCENT), 1.2))
         half = 22
         painter.drawLine(QPointF(center.x() - half, center.y() - 52),
                          QPointF(center.x() + half, center.y() - 52))
 
+    # ---------- 页面切换 ----------
+
     def _switch_to(self, index):
-        """切换左栏导航对应的页面：只做内容区左滑过渡，内容暂为占位。"""
+        """切换左栏导航对应的页面：内容区左滑过渡，首屏控件跟着一起走。"""
         if index == self._active or index < 0 or index >= NAV_COUNT:
             return
+        self._switch_prev = self._active
         self._active = index
+        self._notice_key = None
         if self._switch_anim is not None:
             self._switch_anim.stop()
             self._switch_anim = None
@@ -344,16 +841,21 @@ class MainView(QWidget):
         self._switch_anim = anim
         self._switch_value = 0.0
         anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        self._sync_home_state()
         self.update()
 
     def _on_switch_value(self, value):
         self._switch_value = float(value)
+        self._sync_home_state()
         self.update()
 
     def _finish_switch(self):
         self._switch_anim = None
         self._switch_value = None
+        self._sync_home_state()
         self.update()
+
+    # ---------- 鼠标交互 ----------
 
     def mouseMoveEvent(self, event):
         pos = event.position()

@@ -23,14 +23,17 @@ TITLE_IN = (1.72, 2.18)
 AUTH_IN = (2.10, 2.50)
 SCAN_START = 2.24
 SCAN_PERIOD = 2.9
-# 点击授权后：文字收拢淡出，左右箭头朝各自指向的方向相对飞出、溶掉，
-# 箭头散尽的瞬间即把镜头交给窗口前推过渡，不再变出进度条。
+# 点击授权后：文字收拢淡出，左右箭头朝各自指向的方向相对飞出、溶掉；
+# 箭头合拢散尽后，原地从中心长出一条细进度条并走满，走满才把镜头交给后面。
 MORPH_FLY_START = 0.05
 MORPH_FLY_DUR = 0.30
 # 箭头飞到中心前就开始收窄淡出，到尾段正好散尽。
 MORPH_FADE_START = 0.70   # 以飞行进度 fly_k 计
 MORPH_FLY_END = MORPH_FLY_START + MORPH_FLY_DUR
-GRANT_DUR = MORPH_FLY_END
+# 进度条：轨道从中心向两端展开，随后暖色填充从左走到右。
+BAR_GROW = 0.14
+BAR_RUN = 0.78
+GRANT_DUR = MORPH_FLY_END + BAR_GROW + BAR_RUN
 STEP = 0.016
 
 FOCAL = 3.6
@@ -963,8 +966,48 @@ class SplashView(QWidget):
                              QPointF(box.right() - 8, box.bottom() + 2))
 
     def _paint_grant(self, painter, box):
-        """点击授权后的按钮形态变化：箭头拉出后散尽，不再变出进度条。"""
+        """点击授权后的按钮形态变化：箭头合拢散尽后，原地长出小进度条并走满。"""
         self._paint_auth_morph(painter, box, self._grant_t)
+        self._paint_grant_bar(painter, box, self._grant_t)
+
+    def _paint_grant_bar(self, painter, box, t):
+        """授权进度条：箭头合拢处先向两侧伸出细轨道，暖色填充再从头走满。"""
+        local = t - MORPH_FLY_END
+        if local < 0.0:
+            return
+        grow = _smooth(_clamp(local / BAR_GROW))
+        if grow <= 0.0:
+            return
+
+        center = box.center()
+        cy = center.y()
+        full_w = box.width()
+        x0 = center.x() - full_w / 2.0
+        track_w = full_w * grow
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(232, 176, 122, 44))
+        painter.drawRoundedRect(QRectF(center.x() - track_w / 2.0, cy - 1.5,
+                                       track_w, 3.0), 1.5, 1.5)
+
+        p = _clamp((local - BAR_GROW) / BAR_RUN)
+        if p <= 0.0:
+            return
+        fill_w = max(1.5, full_w * p)
+        fill = QLinearGradient(x0, 0.0, x0 + full_w, 0.0)
+        fill.setColorAt(0.0, QColor(206, 126, 70, 230))
+        fill.setColorAt(0.6, QColor(232, 170, 112, 244))
+        fill.setColorAt(1.0, QColor(255, 240, 218, 255))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(QRectF(x0, cy - 1.5, fill_w, 3.0), 1.5, 1.5)
+
+        # 前缘一点暖光，让走到哪儿一眼能看出来
+        head_x = x0 + fill_w
+        glow = QRadialGradient(QPointF(head_x, cy), 7.0)
+        glow.setColorAt(0.0, QColor(255, 244, 226, 190))
+        glow.setColorAt(0.45, QColor(238, 180, 126, 56))
+        glow.setColorAt(1.0, QColor(238, 180, 126, 0))
+        painter.setBrush(glow)
+        painter.drawEllipse(QPointF(head_x, cy), 7.0, 7.0)
 
     def _draw_arrow_run(self, painter, x, baseline, text, color):
         """按与闲置态相同的字距画一组箭头（与 _paint_arrow_run 的步进一致）。"""
@@ -978,7 +1021,7 @@ class SplashView(QWidget):
 
     def _paint_auth_morph(self, painter, box, t):
         """按钮的退场：文字闪一下后压扁淡出，左右箭头朝各自指向的方向相对飞出，
-        临近中心时收窄溶掉。整段只做减法，不留下任何进度条残影。
+        临近中心时收窄溶掉；散尽后由 _paint_grant_bar 接着画出进度条。
         """
         center = box.center()
         metrics = self._auth_metrics

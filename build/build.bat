@@ -26,7 +26,7 @@ echo Version : %APPVER%
 echo Panda3D : %P3DIR%
 echo Icon    : icon.ico
 
-python -u -m nuitka --standalone --assume-yes-for-downloads --windows-console-mode=force --noinclude-pytest-mode=nofollow --noinclude-setuptools-mode=nofollow --noinclude-unittest-mode=nofollow --enable-plugin=pyside6 --include-package=direct --include-package=panda3d %P3DATA% --windows-icon-from-ico="icon.ico" --include-data-file="icon.ico"="icon.ico" --output-dir="build\dist" --output-filename="AimPrint.exe" --product-name="AimPrint" --file-description="AimPrint" --product-version="%APPVER%" --file-version="%APPVER%" --remove-output --show-progress --jobs=4 main.py
+python -u -m nuitka --standalone --assume-yes-for-downloads --windows-console-mode=force --noinclude-pytest-mode=nofollow --noinclude-setuptools-mode=nofollow --noinclude-unittest-mode=nofollow --enable-plugin=pyside6 --include-package=direct --include-package=panda3d %P3DATA% --windows-icon-from-ico="icon.ico" --include-data-file="icon.ico"="icon.ico" --include-data-dir="assets=assets" --output-dir="build\dist" --output-filename="AimPrint.exe" --product-name="AimPrint" --file-description="AimPrint" --product-version="%APPVER%" --file-version="%APPVER%" --remove-output --show-progress --jobs=4 main.py
 if errorlevel 1 (
   echo [ERROR] build failed
   exit /b 1
