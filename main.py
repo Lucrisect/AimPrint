@@ -132,6 +132,7 @@ def main():
     from src.ui.main_view import MainView
     from src.ui.settings_view import SettingsView
     from src.ui.splash import SplashView
+    from src.ui.thanks_view import ThanksView
     from src.ui.update_view import UpdateView
 
     set_app_user_model_id()
@@ -154,12 +155,14 @@ def main():
     main_view = MainView()
     settings_view = SettingsView()
     about_view = AboutView()
+    thanks_view = ThanksView()
     update_view = UpdateView()
     window.stack.addWidget(splash)
     window.stack.addWidget(boot)
     window.stack.addWidget(main_view)
     window.stack.addWidget(settings_view)
     window.stack.addWidget(about_view)
+    window.stack.addWidget(thanks_view)
     window.stack.addWidget(update_view)
 
     def enter_boot():
@@ -187,10 +190,6 @@ def main():
         else:
             window.set_page(settings_view)
 
-    def open_about():
-        about_view.retranslate()
-        window.set_page(about_view, region=about_view.content_rect)
-
     def open_update(info):
         update_view.open(info)
         window.set_page(update_view)
@@ -205,6 +204,7 @@ def main():
         main_view.retranslate()
         settings_view.retranslate()
         about_view.retranslate()
+        thanks_view.retranslate()
         update_view.retranslate()
         window.update()
 
@@ -289,10 +289,17 @@ def main():
         proc.start(program, args)
 
     def on_section_requested(source, key):
-        if source is settings_view and key == "about":
-            open_about()
-        elif source is about_view and key == "general":
-            open_settings(back=True)
+        pages = {
+            "general": settings_view,
+            "about": about_view,
+            "thanks": thanks_view,
+        }
+        page = pages.get(key)
+        if page is None or page is source:
+            return
+        page.retranslate()
+        # 设置内项目切换方向统一向左，左侧栏保持静止
+        window.set_page(page, region=page.content_rect)
 
     splash.granted.connect(enter_boot)
     boot.finished.connect(enter_main)
@@ -301,12 +308,15 @@ def main():
     main_view.calibration_requested.connect(start_calibration)
     settings_view.back_requested.connect(open_main)
     about_view.back_requested.connect(open_main)
+    thanks_view.back_requested.connect(open_main)
     about_view.update_requested.connect(open_update)
     update_view.back_requested.connect(close_update)
     settings_view.section_requested.connect(
         lambda key: on_section_requested(settings_view, key))
     about_view.section_requested.connect(
         lambda key: on_section_requested(about_view, key))
+    thanks_view.section_requested.connect(
+        lambda key: on_section_requested(thanks_view, key))
     settings_view.language_changed.connect(apply_language)
 
     splash.start()

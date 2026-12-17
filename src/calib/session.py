@@ -40,8 +40,19 @@ MIN_TURN_FRAC = 0.12
 FEEDBACK_TIME = 0.85
 RETRY_TIME = 0.70
 # 判定"合适"的相对偏差带；离散度超过该比例提示重测
-MATCH_TOL = 0.035
+# ±1.5% 以内保持原值：原值 2.00 时约一个刻度（0.01）的误差量级；
+# 偏差更大就按本组 counts/360 推算值调整，避免"明明不准却判合适"
+MATCH_TOL = 0.015
 CI_LIMIT_PCT = 3.0
+
+# 首页可选的三档判定预设：match_tol 是"合适"的容差带，ci_limit 是提示重测的离散上限
+PRESETS = {
+    "loose": {"match_tol": 0.025, "ci_limit": 5.0},
+    "standard": {"match_tol": 0.015, "ci_limit": 3.0},
+    "strict": {"match_tol": 0.008, "ci_limit": 2.0},
+}
+PRESET_ORDER = ("loose", "standard", "strict")
+DEFAULT_PRESET = "standard"
 # 推算出的灵敏度落在这个区间之外时截断，避免异常动作给出离谱的值
 SENS_MIN = 0.05
 SENS_MAX = 20.0
@@ -53,11 +64,11 @@ def _round_sens(value):
     return round(value, 2) if value >= 1.0 else round(value, 3)
 
 
-def _verdict_for(ratio):
+def _verdict_for(ratio, tol=MATCH_TOL):
     """跟转比例的中位数落在容差带内算合适。"""
-    if ratio > 1.0 + MATCH_TOL:
+    if ratio > 1.0 + tol:
         return "high"
-    if ratio < 1.0 - MATCH_TOL:
+    if ratio < 1.0 - tol:
         return "low"
     return "match"
 
@@ -180,11 +191,13 @@ class CalibrationSummary:
     retest: bool
     rounds: list = field(default_factory=list)
     blocks: list = field(default_factory=list)
+    preset: str = DEFAULT_PRESET
 
     def as_dict(self):
         return {
             "sens": self.sens,
             "dpi": self.dpi,
+            "preset": self.preset,
             "total_rounds": self.total_rounds,
             "valid_count": self.valid_count,
             "used_count": self.used_count,
@@ -214,7 +227,9 @@ def _median(values):
     return (ordered[mid - 1] + ordered[mid]) * 0.5
 
 
-def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None):
+def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
+              match_tol=MATCH_TOL, ci_limit=CI_LIMIT_PCT,
+              preset=DEFAULT_PRESET):
     """汇总全部轮次：最终建议值以最后一组的结论为准，离散度取后 10 次估算。"""
     blocks = list(blocks or [])
     valid = [r for r in results if r.valid and r.counts360 > 0.0]
@@ -239,7 +254,7 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None):
         suggested_sens = _round_sens(last.sens if verified else last.suggested_sens)
     elif usable and counts_median > 0.0:
         ratio_median = _median([r.ratio for r in usable])
-        verdict = _verdict_for(ratio_median)
+        verdict = _verdict_for(ratio_median, match_tol)
         verified = False
         suggested_sens = _round_sens(360.0 / (counts_median * M_YAW))
     else:
@@ -275,9 +290,10 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None):
         suggested_sens=suggested_sens,
         suggested_dpi=suggested_dpi,
         cm360=cm360,
-        retest=ci_pct > CI_LIMIT_PCT,
+        retest=ci_pct > ci_limit,
         rounds=[r.as_dict() for r in results],
         blocks=blocks,
+        preset=preset,
     )
 
 
@@ -285,7 +301,8 @@ class CalibrationSession:
     """一次完整标定的回合推进器；每帧调用 tick 传入视角与鼠标增量。"""
 
     def __init__(self, sens, dpi=None, total_rounds=TOTAL_ROUNDS,
-                 angles=ROUND_ANGLES, block_size=BLOCK_SIZE):
+                 angles=ROUND_ANGLES, block_size=BLOCK_SIZE,
+                 preset=DEFAULT_PRESET):
         if sens is None or not math.isfinite(sens) or sens <= 0:
             raise ValueError("sens must be a positive number")
         self.start_sens = float(sens)
@@ -294,6 +311,10 @@ class CalibrationSession:
         self.total_rounds = max(1, int(total_rounds))
         self.block_size = max(1, int(block_size))
         self.angles = tuple(angles) if angles else ROUND_ANGLES
+        self.preset = DEFAULT_PRESET
+        self.match_tol = MATCH_TOL
+        self.ci_limit = CI_LIMIT_PCT
+        self.set_preset(preset)
         self.state = "idle"
         self.round_index = 0
         self.plan = None
@@ -326,6 +347,16 @@ class CalibrationSession:
     @property
     def block_count(self):
         return int(math.ceil(self.total_rounds / float(self.block_size)))
+
+    def set_preset(self, preset):
+        """切换判定档位（宽松 / 标准 / 严格）；未知档位回退到标准。"""
+        if preset not in PRESETS:
+            preset = DEFAULT_PRESET
+        spec = PRESETS[preset]
+        self.preset = preset
+        self.match_tol = float(spec["match_tol"])
+        self.ci_limit = float(spec["ci_limit"])
+        return self.preset
 
     @property
     def block_index(self):
@@ -499,7 +530,7 @@ class CalibrationSession:
         rounds = list(self._block_rounds)
         ratio_median = _median([r.ratio for r in rounds])
         counts360 = _median([r.counts360 for r in rounds])
-        verdict = _verdict_for(ratio_median)
+        verdict = _verdict_for(ratio_median, self.match_tol)
         if counts360 > 0.0:
             suggested = _round_sens(360.0 / (counts360 * M_YAW))
         else:
@@ -529,5 +560,8 @@ class CalibrationSession:
     def _finish(self):
         self.state = "done"
         self.summary = summarize(self.results, self.start_sens, self.dpi,
-                                 self.total_rounds, self.blocks)
+                                 self.total_rounds, self.blocks,
+                                 match_tol=self.match_tol,
+                                 ci_limit=self.ci_limit,
+                                 preset=self.preset)
         return self.summary

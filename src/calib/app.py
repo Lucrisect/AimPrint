@@ -17,7 +17,8 @@ from direct.showbase.ShowBase import ShowBase
 from src.calib.hud import CalibHud
 from src.calib.render import CalibRenderer
 from src.calib.scene import CalibScene
-from src.calib.session import (BALL_ANGLE_RADIUS, M_YAW, CalibrationSession)
+from src.calib.session import (BALL_ANGLE_RADIUS, DEFAULT_PRESET, M_YAW,
+                               PRESETS, CalibrationSession)
 from src.core import calib_store
 from src.range.scene import CAMERA_POS, ViewModel
 
@@ -45,7 +46,7 @@ def _load_font(loader, filename):
 
 class CalibApp(ShowBase):
     def __init__(self, sens=None, dpi=None, lang="zh_CN",
-                 lock_mouse=True, fov=DEFAULT_FOV):
+                 lock_mouse=True, fov=DEFAULT_FOV, preset=None):
         super().__init__()
         self.disableMouse()
 
@@ -61,6 +62,9 @@ class CalibApp(ShowBase):
         self._skip_mouse = 0
         self._resolved = False
         self._finish_at = None
+        # 先停在准备首页选择判定档位，点“开始标定”后才锁定鼠标进入第一轮
+        self._stage = "setup"
+        self.preset = preset if preset in PRESETS else DEFAULT_PRESET
 
         self._setup_appearance(fov)
         self._setup_fonts()
@@ -70,7 +74,8 @@ class CalibApp(ShowBase):
         self.scene = CalibScene(self.render, self.loader)
         self.viewmodel = ViewModel(self.camera, self.loader)
         self.renderer = CalibRenderer(self, self.viewmodel)
-        self.session = CalibrationSession(self.sens, self.dpi)
+        self.session = CalibrationSession(self.sens, self.dpi,
+                                          preset=self.preset)
         self.hud = CalibHud(self, self._font_label, self._font_mono,
                             self._font_ui, self._lang,
                             self.sens, self.dpi, self.session.total_rounds)
@@ -81,14 +86,23 @@ class CalibApp(ShowBase):
         self.accept("mouse3", self._on_right_click)
         self.accept("window-event", self._on_window_event)
         self.taskMgr.add(self._tick, "calib-tick")
-        self._start_session()
+        self._enter_setup()
 
     # ---------- 初始化 ----------
 
     def _now(self):
         return time.perf_counter()
 
+    def _enter_setup(self):
+        """准备首页：鼠标保持可见，先摆好第一轮的两个球作为背景。"""
+        self._apply_camera()
+        plan = self.session.plan_for(0)
+        self.scene.place_round(plan.direction, plan.angle)
+        self.hud.show_setup(self.preset)
+
     def _start_session(self):
+        self._stage = "run"
+        self.hud.hide_setup()
         now = self._now()
         self._heading = 0.0
         self._pitch = 0.0
@@ -97,6 +111,29 @@ class CalibApp(ShowBase):
         self.scene.place_round(plan.direction, plan.angle)
         self.hud.start_round(plan, 0, self.session.total_rounds,
                              self.session.sens)
+        if self._lock_enabled:
+            self._lock_mouse()
+
+    def _choose_preset(self, preset):
+        """首页切换判定档位。"""
+        if self._stage != "setup" or preset not in PRESETS:
+            return
+        if preset == self.preset:
+            return
+        self.preset = preset
+        self.session.set_preset(preset)
+        self.hud.select_setup(preset)
+
+    def _begin_calibration(self):
+        """首页点击“开始标定”：记住档位并进入第一轮。"""
+        if self._stage != "setup":
+            return
+        try:
+            from src.calib.launch import save_preset
+            save_preset(self.preset)
+        except Exception:
+            pass
+        self._start_session()
 
     def _setup_appearance(self, fov):
         self.setBackgroundColor(0.010, 0.012, 0.018, 1.0)
@@ -145,7 +182,7 @@ class CalibApp(ShowBase):
         active = (bool(props.getOpen()) and bool(props.getForeground())
                   and not bool(props.getMinimized()))
         if (active and self._lock_enabled and not self._locked
-                and self.session.state != "done"):
+                and self._stage != "setup" and self.session.state != "done"):
             self._lock_mouse()
         elif not active and self._locked:
             self.release_mouse()
@@ -184,6 +221,14 @@ class CalibApp(ShowBase):
         return float(watcher.getMouseX()) * aspect, float(watcher.getMouseY())
 
     def _on_click(self):
+        if self._stage == "setup":
+            x, z = self._mouse_pos()
+            hit = self.hud.hit_setup(x, z)
+            if hit == "start":
+                self._begin_calibration()
+            elif hit in PRESETS:
+                self._choose_preset(hit)
+            return
         if self.session.state != "done" or self._finish_at is not None:
             return
         x, z = self._mouse_pos()
@@ -194,7 +239,9 @@ class CalibApp(ShowBase):
             self._quit()
 
     def _on_enter(self):
-        if self.session.state == "done" and self.hud.has_button("apply"):
+        if self._stage == "setup":
+            self._begin_calibration()
+        elif self.session.state == "done" and self.hud.has_button("apply"):
             self._apply_and_quit()
 
     def _on_right_click(self):
@@ -237,6 +284,7 @@ class CalibApp(ShowBase):
 
     def _tick(self, task):
         if (self._lock_enabled and not self._locked
+                and self._stage != "setup"
                 and self.session.state != "done"
                 and self.win.getProperties().getForeground()):
             self._lock_mouse()
@@ -288,6 +336,10 @@ class CalibApp(ShowBase):
         self.hud.set_crosshair_hot(hot)
 
         t = now - self._t0
+        if self._stage == "setup":
+            mx, mz = self._mouse_pos()
+            self.hud.set_setup_hover(self.hud.hit_setup(mx, mz))
+            self.hud.update_setup(t)
         self.scene.update(t)
         self.viewmodel.update(t)
         self.renderer.update()

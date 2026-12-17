@@ -11,7 +11,11 @@ import ctypes
 import math
 import sys
 
+from src.calib.session import DEFAULT_PRESET, PRESETS
 from src.core import paths
+
+
+PRESET_KEY = "preset"
 
 
 def enable_dpi_awareness():
@@ -91,6 +95,38 @@ def load_start_values():
     return sens, dpi
 
 
+def load_preset():
+    """读取上次选择的判定档位；缺失或非法时回退到标准档。"""
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(paths.config_file(), encoding="utf-8")
+    except (OSError, configparser.Error):
+        return DEFAULT_PRESET
+    key = parser.get("calibration", PRESET_KEY, fallback="").strip().lower()
+    return key if key in PRESETS else DEFAULT_PRESET
+
+
+def save_preset(preset):
+    """记住判定档位（loose / standard / strict），保留 config.ini 里的其它项。"""
+    if preset not in PRESETS:
+        return False
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(paths.config_file(), encoding="utf-8")
+    except (OSError, configparser.Error):
+        parser = configparser.ConfigParser()
+    if not parser.has_section("calibration"):
+        parser.add_section("calibration")
+    parser.set("calibration", PRESET_KEY, preset)
+    try:
+        paths.ensure_dirs()
+        with open(paths.config_file(), "w", encoding="utf-8") as fh:
+            parser.write(fh, space_around_delimiters=False)
+    except OSError:
+        return False
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="python -m src.calib",
@@ -117,7 +153,7 @@ def main(argv=None):
 
     from src.calib.app import CalibApp
     app = CalibApp(sens=sens, dpi=dpi, lang=args.lang,
-                   lock_mouse=True)
+                   lock_mouse=True, preset=load_preset())
     try:
         app.run()
     except SystemExit:

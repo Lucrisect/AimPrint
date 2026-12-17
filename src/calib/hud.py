@@ -14,7 +14,8 @@ from direct.gui.OnscreenText import OnscreenText
 from panda3d.core import (NodePath, PNMImage, SamplerState, TextNode, Texture,
                           TransparencyAttrib)
 
-from src.calib.session import BALL_ANGLE_RADIUS, BLOCK_SIZE, M_YAW, _round_sens
+from src.calib.session import (BALL_ANGLE_RADIUS, BLOCK_SIZE, DEFAULT_PRESET,
+                               M_YAW, PRESET_ORDER, PRESETS, _round_sens)
 from src.calib.strings import text as tr_text
 
 REF_HEIGHT = 900.0
@@ -47,6 +48,24 @@ S_SUM_SMALL = 0.026
 S_SUM_ASK = 0.038
 S_SUM_FOOT = 0.027
 S_SUM_BUTTON = 0.032
+S_SETUP_TITLE = 0.050
+
+# 控件样式取自主界面设置页的语言选择控件（src/ui/widgets.py SegmentedControl）
+CTRL_RADIUS = 11.0
+CTRL_SEG_RADIUS = 8.0
+CTRL_PAD = 4.0
+CTRL_H = 46.0
+CTRL_SEG_H = CTRL_H - 2.0 * CTRL_PAD
+CTRL_BORDER_W = 1.0
+CTRL_EDGE = (0.2706, 0.2980, 0.3451, 0.92)        # theme.EDGE_HI
+CTRL_ACCENT = (0.7529, 0.4392, 0.2275, 1.0)       # theme.ACCENT
+CTRL_ACCENT_HI = (0.9020, 0.6431, 0.4118, 1.0)    # theme.ACCENT_HI
+CTRL_TEXT = (0.9098, 0.8941, 0.8627, 1.0)         # theme.TEXT
+CTRL_TEXT_DIM = (0.4353, 0.4627, 0.5059, 1.0)     # theme.TEXT_DIM
+CTRL_FILL = (1.0, 1.0, 1.0, 4.0 / 255.0)
+CTRL_FILL_HOVER = (1.0, 1.0, 1.0, 6.0 / 255.0)
+CTRL_FILL_ACTIVE = (0.7529, 0.4392, 0.2275, 26.0 / 255.0)
+CTRL_FILL_ACTIVE_HOVER = (0.7529, 0.4392, 0.2275, 48.0 / 255.0)
 
 # 汇总页按钮配色（主按钮暖铜填充，次按钮深底描边）
 BTN_PRIMARY = (0.84, 0.58, 0.36, 0.96)
@@ -82,6 +101,11 @@ def _fmt_sens(value):
     return f"{whole}.{frac.ljust(2, '0')}"
 
 
+def _fmt_pct(value):
+    """百分比小字：2.5 / 1.5 / 0.8 / 5 这样的最短写法。"""
+    return ("%.2f" % float(value)).rstrip("0").rstrip(".")
+
+
 def _white_texture():
     pnm = PNMImage(4, 4, 3)
     pnm.fill(1.0, 1.0, 1.0)
@@ -105,6 +129,51 @@ def _dot_texture():
     tex.load(pnm)
     tex.setMagfilter(SamplerState.FT_linear)
     tex.setMinfilter(SamplerState.FT_linear)
+    return tex
+
+
+_SHAPE_CACHE = {}
+
+
+def _shape_texture(mode, width, height, radius, border_width=0.0,
+                   supersample=2):
+    """白色抗锯齿圆角矩形形状纹理（RGBA），用 OnscreenImage 的 color 上色。
+
+    mode='fill' 是整块圆角矩形，mode='border' 只留 border_width 宽的描边带。
+    贴图按参考像素放大 supersample 倍，宽高按参考像素计。
+    """
+    key = (mode, round(width, 2), round(height, 2), round(radius, 2),
+           round(border_width, 2), supersample)
+    cached = _SHAPE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    scale = float(supersample)
+    tw = max(2, int(round(width * scale)))
+    th = max(2, int(round(height * scale)))
+    r = min(radius * scale, tw * 0.5, th * 0.5)
+    bw = max(0.0, border_width * scale)
+    pnm = PNMImage(tw, th, 4)  # 新图默认全 0（含 alpha），只需填形状内的像素
+    half_w = tw * 0.5
+    half_h = th * 0.5
+    for y in range(th):
+        qy = abs((y + 0.5) - half_h) - (half_h - r)
+        for x in range(tw):
+            qx = abs((x + 0.5) - half_w) - (half_w - r)
+            d = (math.hypot(max(qx, 0.0), max(qy, 0.0))
+                 + min(max(qx, qy), 0.0) - r)
+            if mode == "border":
+                outer = min(1.0, max(0.0, 0.5 - d))
+                inner = min(1.0, max(0.0, 0.5 - (d + bw)))
+                alpha = outer - inner
+            else:
+                alpha = min(1.0, max(0.0, 0.5 - d))
+            if alpha > 0.0:
+                pnm.setXelA(x, y, 1.0, 1.0, 1.0, alpha)
+    tex = Texture(f"calib-hud-shape-{mode}-{tw}x{th}")
+    tex.load(pnm)
+    tex.setMagfilter(SamplerState.FT_linear)
+    tex.setMinfilter(SamplerState.FT_linear)
+    _SHAPE_CACHE[key] = tex
     return tex
 
 
@@ -136,6 +205,25 @@ class CalibHud:
         self._summary_enabled = False
         self._hover_button = None
         self._progress_nodes = []
+
+        # 准备首页（判定档位选择）的节点与状态
+        self._setup_nodes = []
+        self._collect_setup = False
+        self._setup_enabled = False
+        self._setup_hover = None
+        self._setup_preset = DEFAULT_PRESET
+        self._setup_ctrl_w = 420.0
+        self._setup_desc_node = None
+        self._setup_labels = {}
+        self._setup_hover_nodes = {}
+        self._setup_indicator = []
+        self._setup_start_nodes = {}
+        self._setup_segments = {}
+        self._setup_start_rect = None
+        self._setup_ind_x = 0.0
+        self._setup_ind_target = 0.0
+        self._setup_anim_last = None
+        self._setup_seg_cz = 0.0
 
         aspect = base.getAspectRatio()
         self._aspect = aspect
@@ -246,6 +334,8 @@ class CalibHud:
         )
         if self._collect_summary:
             self._summary_nodes.append(node)
+        if self._collect_setup:
+            self._setup_nodes.append(node)
         return node
 
     def _image(self, pos, scale, color, texture=None, parent=None,
@@ -264,6 +354,28 @@ class CalibHud:
         image.setBin("fixed", sort)
         if self._collect_summary:
             self._summary_nodes.append(image)
+        if self._collect_setup:
+            self._setup_nodes.append(image)
+        return image
+
+    def _shape(self, cx, cz, width, height, mode, radius, color,
+               border_width=0.0, sort=_DRAW_ORDER):
+        """画一块圆角矩形（参考像素尺寸）；控件样式与设置页分段控件一致。"""
+        texture = _shape_texture(mode, width, height, radius, border_width)
+        image = OnscreenImage(
+            image=texture,
+            parent=self._base.aspect2d,
+            pos=(cx, 0.0, cz),
+            scale=(width * 0.5 * PX, 1.0, height * 0.5 * PX),
+            color=color,
+            sort=sort,
+        )
+        image.setTransparency(TransparencyAttrib.MAlpha)
+        image.setBin("fixed", sort)
+        if self._collect_summary:
+            self._summary_nodes.append(image)
+        if self._collect_setup:
+            self._setup_nodes.append(image)
         return image
 
     # ---------- 准星 ----------
@@ -426,6 +538,241 @@ class CalibHud:
         self._arrow.setColor(ACCENT[0], ACCENT[1], ACCENT[2], alpha)
         drift = 4.0 * PX * (wave - 0.5) * direction
         self._arrow.setPos(screen_x + drift, 0.0)
+
+    # ---------- 准备首页：判定档位 ----------
+
+    def _clear_setup(self):
+        for node in self._setup_nodes:
+            try:
+                node.destroy()
+            except Exception:
+                try:
+                    node.removeNode()
+                except Exception:
+                    pass
+        self._setup_nodes = []
+        self._setup_desc_node = None
+        self._setup_labels = {}
+        self._setup_hover_nodes = {}
+        self._setup_indicator = []
+        self._setup_start_nodes = {}
+        self._setup_segments = {}
+        self._setup_start_rect = None
+        self._setup_enabled = False
+        self._setup_hover = None
+
+    def show_setup(self, preset):
+        """标定首页：选择判定档位（宽松 / 标准 / 严格）。"""
+        self._clear_setup()
+        if preset not in PRESETS:
+            preset = DEFAULT_PRESET
+        self._setup_preset = preset
+        self._setup_enabled = True
+        self._collect_setup = True
+        try:
+            self._build_setup()
+        finally:
+            self._collect_setup = False
+        self._setup_ind_target = self._setup_seg_x(PRESET_ORDER.index(preset))
+        self._setup_ind_x = self._setup_ind_target
+        self._setup_anim_last = None
+        self._move_setup_indicator(self._setup_ind_x)
+        self._refresh_setup()
+
+    def _setup_seg_x(self, index):
+        inner = (self._setup_ctrl_w - 2.0 * CTRL_PAD) / 3.0
+        left = -self._setup_ctrl_w * 0.5 + CTRL_PAD
+        return (left + inner * (index + 0.5)) * PX
+
+    def _build_setup(self):
+        pw = 620.0
+        ph = 420.0
+        zc = 0.0
+        top = zc + ph * 0.5 * PX
+        base = _SUMMARY_SORT
+        self._image((0.0, 0.0, 0.0), (self._aspect, 1.0, 1.0),
+                    (0.012, 0.016, 0.022, 0.72), sort=base)
+        self._image((0.0, 0.0, zc), (pw * 0.5 * PX, 1.0, ph * 0.5 * PX),
+                    (0.060, 0.070, 0.090, 0.97), sort=base + 1)
+        border = (0.22, 0.25, 0.30, 0.75)
+        self._image((0.0, 0.0, top), (pw * 0.5 * PX, 1.0, 0.5 * PX),
+                    border, sort=base + 2)
+        self._image((0.0, 0.0, zc - ph * 0.5 * PX), (pw * 0.5 * PX, 1.0, 0.5 * PX),
+                    border, sort=base + 2)
+        self._image((-pw * 0.5 * PX, 0.0, zc), (0.5 * PX, 1.0, ph * 0.5 * PX),
+                    border, sort=base + 2)
+        self._image((pw * 0.5 * PX, 0.0, zc), (0.5 * PX, 1.0, ph * 0.5 * PX),
+                    border, sort=base + 2)
+        self._image((0.0, 0.0, top - 4.0 * PX),
+                    (pw * 0.5 * PX - 46.0 * PX, 1.0, 1.5 * PX),
+                    (ACCENT[0], ACCENT[1], ACCENT[2], 0.85), sort=base + 2)
+
+        def ty(px):
+            return top - px * PX
+
+        order = base + 10
+        self._text(tr_text(self._lang, "setup_kicker"), 0.0, ty(42),
+                   S_SUM_KICKER, ACCENT, self._label_font, TextNode.ACenter,
+                   draw_order=order)
+        self._text(tr_text(self._lang, "setup_title"), 0.0, ty(92),
+                   S_SETUP_TITLE, BONE, self._ui_font, TextNode.ACenter,
+                   draw_order=order)
+        self._setup_desc_node = self._text(
+            "", 0.0, ty(142), S_SUM_DESC, DIM, self._ui_font,
+            TextNode.ACenter, may_change=True, draw_order=order)
+
+        # 三段选择器：外观取自主界面设置页的语言选择控件（SegmentedControl）
+        self._setup_ctrl_w = 420.0
+        ctrl_cy = 214.0
+        cz = ty(ctrl_cy)
+        self._setup_seg_cz = cz
+        self._shape(0.0, cz, self._setup_ctrl_w, CTRL_H, "fill", CTRL_RADIUS,
+                    CTRL_FILL, sort=base + 3)
+        self._shape(0.0, cz, self._setup_ctrl_w, CTRL_H, "border",
+                    CTRL_RADIUS, CTRL_EDGE, CTRL_BORDER_W, sort=base + 4)
+        seg_w = (self._setup_ctrl_w - 2.0 * CTRL_PAD) / 3.0
+        for index, key in enumerate(PRESET_ORDER):
+            cx = self._setup_seg_x(index)
+            hover = self._shape(cx, cz, seg_w - 4.0, CTRL_SEG_H - 4.0, "fill",
+                                CTRL_SEG_RADIUS, CTRL_FILL_HOVER,
+                                sort=base + 7)
+            hover.hide()
+            self._setup_hover_nodes[key] = hover
+            label = self._text(
+                tr_text(self._lang, "setup_preset_" + key), cx, cz,
+                S_SUM_BUTTON, CTRL_TEXT_DIM, self._ui_font, TextNode.ACenter,
+                may_change=True, draw_order=order)
+            self._center_text(label, cx, cz)
+            self._setup_labels[key] = label
+            self._setup_segments[key] = (cx, cz, seg_w * 0.5 * PX,
+                                         CTRL_SEG_H * 0.5 * PX)
+        ind_fill = self._shape(0.0, cz, seg_w, CTRL_SEG_H, "fill",
+                               CTRL_SEG_RADIUS, CTRL_FILL_ACTIVE, sort=base + 5)
+        ind_border = self._shape(0.0, cz, seg_w, CTRL_SEG_H, "border",
+                                 CTRL_SEG_RADIUS, CTRL_ACCENT, CTRL_BORDER_W,
+                                 sort=base + 6)
+        self._setup_indicator = [ind_fill, ind_border]
+
+        # 开始按钮：选中段同款（强调描边 + 淡橙底 + 橙字）
+        start_cy = 316.0
+        scz = ty(start_cy)
+        start_w = 220.0
+        start_fill = self._shape(0.0, scz, start_w, CTRL_H, "fill",
+                                 CTRL_RADIUS, CTRL_FILL_ACTIVE, sort=base + 5)
+        start_border = self._shape(0.0, scz, start_w, CTRL_H, "border",
+                                   CTRL_RADIUS, CTRL_ACCENT, CTRL_BORDER_W,
+                                   sort=base + 6)
+        start_label = self._text(
+            tr_text(self._lang, "setup_start"), 0.0, scz, S_SUM_BUTTON,
+            CTRL_ACCENT_HI, self._ui_font, TextNode.ACenter,
+            may_change=True, draw_order=order)
+        self._center_text(start_label, 0.0, scz)
+        self._setup_start_nodes = {"fill": start_fill, "border": start_border,
+                                   "label": start_label}
+        self._setup_start_rect = (0.0, scz, start_w * 0.5 * PX,
+                                  CTRL_H * 0.5 * PX)
+        self._text(tr_text(self._lang, "setup_hint"), 0.0, ty(378),
+                   S_SUM_SMALL, FAINT, self._ui_font, TextNode.ACenter,
+                   draw_order=order)
+
+    def _refresh_setup(self):
+        """按当前档位与悬停状态刷新文案、文字颜色和悬停底。"""
+        if not self._setup_enabled:
+            return
+        preset = self._setup_preset
+        spec = PRESETS[preset]
+        if self._setup_desc_node is not None:
+            self._setup_desc_node.setText(tr_text(
+                self._lang, "setup_desc",
+                tol=_fmt_pct(spec["match_tol"] * 100.0),
+                ci=_fmt_pct(spec["ci_limit"])))
+        hover = self._setup_hover
+        for key, label in self._setup_labels.items():
+            if key == preset:
+                color = CTRL_ACCENT_HI
+            elif key == hover:
+                color = CTRL_TEXT
+            else:
+                color = CTRL_TEXT_DIM
+            label.setColor(*color)
+            node = self._setup_hover_nodes.get(key)
+            if node is not None:
+                if key == hover and key != preset:
+                    node.show()
+                else:
+                    node.hide()
+        on_start = hover == "start"
+        fill = self._setup_start_nodes.get("fill")
+        border = self._setup_start_nodes.get("border")
+        if fill is not None and border is not None:
+            fill.setColor(*(CTRL_FILL_ACTIVE_HOVER if on_start
+                            else CTRL_FILL_ACTIVE))
+            border.setColor(*(CTRL_ACCENT_HI if on_start else CTRL_ACCENT))
+
+    def _move_setup_indicator(self, x):
+        self._setup_ind_x = x
+        for node in self._setup_indicator:
+            node.setPos(x, 0.0, self._setup_seg_cz)
+
+    def select_setup(self, preset):
+        """切换档位：指示块滑到新段，文案与颜色随之更新。"""
+        if not self._setup_enabled or preset not in PRESETS:
+            return
+        if preset == self._setup_preset:
+            return
+        self._setup_preset = preset
+        self._setup_ind_target = self._setup_seg_x(PRESET_ORDER.index(preset))
+        self._setup_anim_last = None
+        self._refresh_setup()
+
+    def set_setup_hover(self, hover):
+        if not self._setup_enabled:
+            hover = None
+        if hover == self._setup_hover:
+            return
+        self._setup_hover = hover
+        self._refresh_setup()
+
+    def update_setup(self, t):
+        """每帧驱动指示块缓动（OutCubic 风格近似）。"""
+        if not self._setup_enabled:
+            return
+        target = self._setup_ind_target
+        if self._setup_ind_x == target:
+            self._setup_anim_last = None
+            return
+        if self._setup_anim_last is None:
+            self._setup_anim_last = t
+            return
+        dt = max(0.0, min(0.1, t - self._setup_anim_last))
+        self._setup_anim_last = t
+        if dt <= 0.0:
+            return
+        k = 1.0 - math.exp(-16.0 * dt)
+        x = self._setup_ind_x + (target - self._setup_ind_x) * k
+        if abs(target - x) < 5e-4:
+            x = target
+        self._move_setup_indicator(x)
+
+    def hit_setup(self, x, z):
+        """首页命中测试：返回档位名、'start' 或 None。"""
+        if not self._setup_enabled or x is None or z is None:
+            return None
+        for key in PRESET_ORDER:
+            rect = self._setup_segments.get(key)
+            if rect is None:
+                continue
+            cx, cz, half_w, half_h = rect
+            if abs(x - cx) <= half_w and abs(z - cz) <= half_h:
+                return key
+        if self._setup_start_rect is not None:
+            cx, cz, half_w, half_h = self._setup_start_rect
+            if abs(x - cx) <= half_w and abs(z - cz) <= half_h:
+                return "start"
+        return None
+
+    def hide_setup(self):
+        self._clear_setup()
 
     # ---------- 汇总面板 ----------
 
