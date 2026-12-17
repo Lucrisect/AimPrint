@@ -19,7 +19,7 @@ ITEM_H = 44
 ITEM_GAP = 8
 ITEM_TOP = 124
 
-SECTIONS = ("general", "about")
+SECTIONS = ("general", "about", "thanks")
 
 
 class SettingsPage(QWidget):
@@ -68,7 +68,7 @@ class SettingsPage(QWidget):
 
     @staticmethod
     def _section_label(key):
-        return tr("settings.general" if key == "general" else "settings.about")
+        return tr(f"settings.{key}")
 
     def _paint_nav(self, painter, rect):
         painter.fillRect(QRectF(rect.left(), rect.top(), NAV_W, rect.height()), QColor(theme.BG))
@@ -120,6 +120,14 @@ class SettingsPage(QWidget):
                 painter.setBrush(QColor(theme.BG))
                 painter.drawEllipse(QPointF(x + knob, y + offset), 2.2, 2.2)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
+        elif key == "thanks":
+            # 心形，表示致谢
+            path = QPainterPath()
+            path.moveTo(x, y + 6.5)
+            path.cubicTo(x - 10.0, y - 0.5, x - 8.0, y - 8.5, x, y - 3.5)
+            path.cubicTo(x + 8.0, y - 8.5, x + 10.0, y - 0.5, x, y + 6.5)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
         else:
             painter.drawEllipse(center, 8, 8)
             painter.drawLine(QPointF(x, y - 3.5), QPointF(x, y + 0.5))

@@ -16,7 +16,7 @@ from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
                            QPainter, QPainterPath, QPen, QRadialGradient)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
-from src.core import settings
+from src.core import calib_store, settings
 from src.core.i18n import tr
 from src.ui import theme
 from src.ui.widgets import LinkButton, RowButton, ui_font
@@ -102,6 +102,23 @@ def _format_dpi(value):
     return ("%.4f" % value).rstrip("0").rstrip(".")
 
 
+def _positive_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _result_token(data):
+    """标定结果的身份标记：用来判断刷新时是否出现了新一次“设为标定值”。"""
+    if not isinstance(data, dict):
+        return None
+    return (data.get("saved_at"), data.get("finished_label"),
+            data.get("applied"), data.get("suggested_sens"),
+            data.get("suggested_dpi"))
+
+
 class MainView(QWidget):
     """主界面：左侧竖排导航 + 内容区，进场时从镜头推近处落位。"""
 
@@ -121,6 +138,8 @@ class MainView(QWidget):
         self._switch_value = None
         self._switch_prev = 0
         self._notice_key = None
+        self._baseline = calib_store.load_result()
+        self._baseline_token = _result_token(self._baseline)
         self._clock = QElapsedTimer()
         self._last = 0.0
         self._timer = QTimer(self)
@@ -287,13 +306,66 @@ class MainView(QWidget):
             return
 
         settings.save_calibration_start(sens, dpi)
-        self._notice_key = "home.calib_pending"
+        self._notice_key = "home.calib_starting"
         self.update()
         self.calibration_requested.emit(sens, dpi)
 
     def _load_baseline(self):
-        """最近一次标定结果；标定引擎接入后从本地数据读取，目前尚无数据。"""
-        return None
+        """最近一次标定结果：读本地保存的汇总，转成面板需要的字段。"""
+        data = self._baseline
+        if not isinstance(data, dict):
+            return None
+        counts = data.get("counts360")
+        if counts is None:
+            return None
+        try:
+            counts = float(counts)
+        except (TypeError, ValueError):
+            return None
+        return {
+            "counts": counts,
+            "sens": data.get("suggested_sens"),
+            "cm360": data.get("cm360"),
+            "last": data.get("finished_label"),
+        }
+
+    def refresh_baseline(self):
+        """标定进程结束后重新读取本地结果；本次设为标定值时同步回填起点。"""
+        self._baseline = calib_store.load_result()
+        token = _result_token(self._baseline)
+        if token != self._baseline_token:
+            self._baseline_token = token
+            self._fill_start_from_baseline()
+        self.update()
+
+    def _fill_start_from_baseline(self):
+        """左键设为标定值后，把建议值填进起点输入框并记作下次起点。
+
+        只在结果带有 applied 标记时生效；右键或 ESC“暂不设置”不会写文件，
+        刷新时标记不变，因此不会覆盖用户已经填好的起点。
+        """
+        data = self._baseline
+        if not isinstance(data, dict) or not data.get("applied"):
+            return
+        sens = _positive_number(data.get("suggested_sens"))
+        if sens is None:
+            return
+        dpi = _positive_number(data.get("suggested_dpi"))
+        self._sens_edit.setText(_format_sens(sens))
+        self._set_field_error(self._sens_edit, False)
+        if dpi is not None:
+            self._dpi_edit.setText(_format_dpi(dpi))
+            self._set_field_error(self._dpi_edit, False)
+            if not self._dpi_open:
+                self._dpi_open = True
+                self._dpi_link.setText(tr("home.dpi_hide"))
+                self._layout_home()
+        try:
+            settings.save_calibration_start(sens, dpi)
+        except OSError as error:
+            # 输入框仍已回填；配置写入失败只记录，不影响本次界面刷新
+            print(f"[main] 保存标定起点失败：{error}")
+        self._notice_key = "home.calib_applied"
 
     # ---------- 首屏显隐与动画 ----------
 
