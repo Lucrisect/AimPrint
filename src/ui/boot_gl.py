@@ -33,8 +33,9 @@ from shiboken6 import VoidPtr
 
 from src.ui import theme
 from src.ui.rifle_model import VERTEX_FLOATS, load_rifle
+from src.ui.splash import BUCKET_COLORS, BUCKET_WIDTHS
 from src.ui.boot_view import (BG_IN, CAM_DIST, CAM_FOCAL, CAM_PITCH_SET, CAM_YAW_SET,
-                              DISC_IN, DISC_R, DISC_SRC, DISC_T, DURATION, DIST, FOCAL,
+                              DISC_IN, DISC_SRC, DURATION, DIST, FOCAL,
                               GUN_IN, GUN_SCALE, GUN_X, GUN_Y, GUN_Z, MARGIN, PANEL_DELAY,
                               PANEL_DUR, PANEL_T, SKIP_TO, STEP, BootView, _clamp, _ease_out,
                               _smooth)
@@ -1619,43 +1620,43 @@ class BootGLView(QOpenGLWidget):
         self._draw_texture(texture, quad, QColor(255, 255, 255, int(255 * alpha)), 0.8)
 
     def _paint_disc(self):
-        """圆盘：一圈有厚度的侧壁，正面贴软件版烤的仪表；进度条与文字全在纹理里。"""
+        """圆盘：正对屏幕的正圆，不自转、也不吃相机倾角。
+
+        盘面直接画在相机空间 z = CAM_DIST 的平面上、用只含投影的矩阵，所以它永远
+        是正圆并正对镜头；进度条、刻度与文字都在软件版烤好的纹理里，盘内的景深
+        底座也是软件版一起烤进去的。侧壁不画——正对着看时那圈厚度本来也看不见。
+        """
         soft = self._soft
         appear = _smooth(_clamp((self._t - DISC_IN[0]) / (DISC_IN[1] - DISC_IN[0])))
         if appear <= 0.001:
             return
         grow = 0.88 + 0.12 * appear
         value = soft._progress(self._t)
-        rect = QRectF(-DISC_R, -DISC_R, DISC_R * 2, DISC_R * 2)
-        spin = soft._disc_spin(rect, self._t)
-        place, _facing = _xform((("x", spin[3]), ("y", spin[2])), grow)
-        _px, _py, depth = soft._project3((0.0, 0.0, 0.0))
-        alpha = appear * soft._depth_shade(depth)
-
-        wall = []
-        radius = DISC_R + 2.0
-        segments = 40
-        for index in range(segments):
-            a0 = index * math.tau / segments
-            a1 = (index + 1) * math.tau / segments
-            cos0, sin0 = math.cos(a0), math.sin(a0)
-            cos1, sin1 = math.cos(a1), math.sin(a1)
-            front0 = place((cos0 * radius, sin0 * radius, 0.0))
-            front1 = place((cos1 * radius, sin1 * radius, 0.0))
-            back1 = place((cos1 * radius, sin1 * radius, DISC_T))
-            back0 = place((cos0 * radius, sin0 * radius, DISC_T))
-            _quad(wall, front0, front1, back1, back0)
-
-        self._begin_lit(_rgba("#0e0607", 236 / 255.0), alpha=alpha)
-        self._draw(self._program_tex, self._vao_tex, self._vbo_tex, wall,
-                   TEX_STRIDE, GL_TRIANGLES)
-        self._end_lit()
-
+        span = DISC_SRC * grow
         texture = self._face_texture(soft._disc_face(self._t, value, grow))
-        # 角序 tl/tr/br/bl 必须按世界的 +y 在上排，否则盘面会上下颠倒
-        corners = [place((-DISC_SRC, DISC_SRC, 0.0)), place((DISC_SRC, DISC_SRC, 0.0)),
-                   place((DISC_SRC, -DISC_SRC, 0.0)), place((-DISC_SRC, -DISC_SRC, 0.0))]
-        self._draw_texture(texture, corners, QColor(255, 255, 255, int(255 * alpha)), 1.0)
+        # 角序 tl/tr/br/bl 按世界的 +y 在上排，否则盘面会上下颠倒
+        corners = ((-span, span, CAM_DIST), (span, span, CAM_DIST),
+                   (span, -span, CAM_DIST), (-span, -span, CAM_DIST))
+        uvs = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
+        floats = []
+        for index in (0, 1, 2, 0, 2, 3):
+            x, y, z = corners[index]
+            u, v = uvs[index]
+            floats.extend((x, y, z, u, v))
+        program = self._program_tex
+        loc = self._loc_tex
+        program.bind()
+        program.setUniformValue(loc["u_mvp"], self._mvp_fixed)
+        # 顶点已经在相机空间，深度就是 z 本身；盘面贴得很近，雾直接关掉
+        program.setUniformValue(loc["u_view"], QMatrix4x4())
+        self._set_float(loc["u_fog_amount"], 0.0)
+        program.setUniformValue(loc["u_tint"],
+                                QColor(255, 255, 255, int(255 * appear)))
+        texture.bind(0)
+        self._draw(program, self._vao_tex, self._vbo_tex, floats,
+                   TEX_STRIDE, GL_TRIANGLES)
+        texture.release()
+        program.release()
 
     def _paint_panels(self):
         """右侧三块浮板：错峰入场、上下浮动，按深度从远到近排；正面贴软版纹理。"""
@@ -1723,34 +1724,43 @@ class BootGLView(QOpenGLWidget):
         self._paint_gun_particles(model, appear)
 
     def _paint_gun_particles(self, model, appear):
-        """把点云按模型矩阵摆进场景：按亮度分三档，每档一次 draw。
+        """把点云按模型矩阵摆进场景：与启动页同一套分档（一处一颗，不再抽稀）。
 
-        方片在世界上是轴对齐的（不随枪倾），投到屏幕上仍是正的颗粒，跟启动页一致。
+        方片在世界上是轴对齐的（不随枪倾），投到屏幕上仍是正的颗粒。粗细与颜色
+        直接取启动页的 BUCKET_WIDTHS / BUCKET_COLORS，并按同样的比例换算出方片
+        半径，两个动画的颗粒手感才对得上。
         """
         points = getattr(self._soft, "_gun_points", ())
         if not points:
             return
-        # 方片半径按世界单位算（本机 1 世界单位≈1px）：给大了密集处会糊成实心块，
-        # 只留一颗颗的颗粒感
-        size = 1.3
-        buckets = ([], [], [])
-        # 每三颗取一颗：整页都是点阵笔触，粒子太密就会看成一块实体
-        for x, y, z, tone in points[::3]:
+        count = len(BUCKET_COLORS)
+        buckets = [[] for _ in range(count)]
+        for index, (x, y, z, tone) in enumerate(points):
+            bucket = int(_clamp(tone) * (count - 1) + 0.5)
+            # 颗粒收细一档：笔宽按 0.52 折，取一半当半边长
+            half = BUCKET_WIDTHS[bucket] * 0.52 * 0.5
             point = model.map(QVector3D(x, y, z))
             px, py, pz = point.x(), point.y(), point.z()
-            target = buckets[2] if tone > 0.62 else (buckets[1] if tone > 0.34 else buckets[0])
-            target.extend((
-                px - size, py - size, pz, 0.5, 0.5,
-                px + size, py - size, pz, 0.5, 0.5,
-                px + size, py + size, pz, 0.5, 0.5,
-                px - size, py - size, pz, 0.5, 0.5,
-                px + size, py + size, pz, 0.5, 0.5,
-                px - size, py + size, pz, 0.5, 0.5))
-        colors = ((0.52, 0.30, 0.16), (0.74, 0.45, 0.27), (0.90, 0.68, 0.52))
-        for verts, color in zip(buckets, colors):
+            # 每颗再补一颗错开的细点：点没有变多，可颗粒细了以后覆盖不会空，
+            # 看上去是一层更细的网而不是稀拉拉的粗点
+            jitter_x = math.sin(index * 12.9898) * half * 1.5
+            jitter_y = math.cos(index * 78.233) * half * 1.5
+            target = buckets[bucket]
+            for ox, oy in ((0.0, 0.0), (jitter_x, jitter_y)):
+                cx, cy = px + ox, py + oy
+                target.extend((
+                    cx - half, cy - half, pz, 0.5, 0.5,
+                    cx + half, cy - half, pz, 0.5, 0.5,
+                    cx + half, cy + half, pz, 0.5, 0.5,
+                    cx - half, cy - half, pz, 0.5, 0.5,
+                    cx + half, cy + half, pz, 0.5, 0.5,
+                    cx - half, cy + half, pz, 0.5, 0.5))
+        for verts, color in zip(buckets, BUCKET_COLORS):
             if not verts:
                 continue
-            self._begin_lit(color, alpha=0.85 * appear)
+            r, g, b, alpha = color
+            self._begin_lit((r / 255.0, g / 255.0, b / 255.0),
+                            alpha=alpha / 255.0 * 0.95 * appear)
             self._draw(self._program_tex, self._vao_tex, self._vbo_tex, verts,
                        TEX_STRIDE, GL_TRIANGLES)
             self._end_lit()
