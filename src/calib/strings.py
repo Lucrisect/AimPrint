@@ -1,0 +1,116 @@
+"""
+strings
+标定场景的界面文案（中英两套，内联避免打包带数据目录）。
+标定进程不引入 Qt，语言由主进程通过 --lang 传入。
+
+Copyright (c) 2026 Lucrisect · github.com/Lucrisect
+"""
+
+TEXTS = {
+    "zh_CN": {
+        "kicker": "A I M P R I N T  /  C A L I B R A T I O N",
+        "title": "跟转定基准",
+        "subtitle": "左右各 6 次 · 采用后 10 次中位数",
+        "label_sens": "SENS",
+        "label_dpi": "DPI",
+        "label_counts": "COUNTS/360",
+        "label_round": "ROUND",
+        "label_target": "目标",
+        "target_right": "右侧小球",
+        "target_left": "左侧小球",
+        "bay": "GRID BAY · 12 ROUNDS",
+        "status_ready": "就绪",
+        "status_recording": "记录中",
+        "status_feedback": "结算",
+        "status_done": "完成",
+        "prompt_right": "将准星移到右侧小球",
+        "prompt_left": "将准星移到左侧小球",
+        "prompt_sub": "自然甩到位后停住，本轮自动结算",
+        "prompt_hold": "保持停住",
+        "prompt_hold_sub": "正在记录本次跟转",
+        "hint_esc": "ESC  退出标定",
+        "feedback_hit": "命中 · 偏差 {err:+.1f}°",
+        "feedback_high": "过冲 {err:+.1f}° · 当前偏高",
+        "feedback_low": "欠冲 {err:+.1f}° · 当前偏低",
+        "feedback_next": "下一轮即将开始",
+        "feedback_final": "12 次跟转完成，正在汇总",
+        "feedback_retry": "动作无效 · 本轮重来",
+        "feedback_retry_sub": "从起始小球甩向目标小球并停住",
+        "summary_kicker": "C A L I B R A T I O N  C O M P L E T E",
+        "summary_title": "标定完成",
+        "summary_high_dpi": "当前 DPI 偏高",
+        "summary_high_sens": "当前灵敏度偏高",
+        "summary_low_dpi": "当前 DPI 偏低",
+        "summary_low_sens": "当前灵敏度偏低",
+        "summary_match": "当前设定合适",
+        "summary_desc_high": "跟转普遍过冲：同样的手部动作转多了，建议下调。",
+        "summary_desc_low": "跟转普遍欠冲：同样的手部动作转不够，建议上调。",
+        "summary_desc_match": "过冲与欠冲基本抵消，偏差在容差内，可以保持当前设置。",
+        "summary_meta": "{rounds} 次跟转 · 采用后 {used} 次中位数",
+        "summary_counts": "COUNTS/360",
+        "summary_sens": "建议灵敏度",
+        "summary_dpi": "建议 DPI",
+        "summary_cm360": "cm/360  {cm:.2f} · 依填写的 DPI 换算",
+        "summary_ci": "样本离散 ±{ci:.1f}%",
+        "summary_retest": "离散偏大（±{ci:.1f}%），建议重新标定",
+        "summary_footer": "左键或 ESC 返回主界面",
+    },
+    "en_US": {
+        "kicker": "A I M P R I N T  /  C A L I B R A T I O N",
+        "title": "Flick Baseline",
+        "subtitle": "6 flicks each way · median of the last 10",
+        "label_sens": "SENS",
+        "label_dpi": "DPI",
+        "label_counts": "COUNTS/360",
+        "label_round": "ROUND",
+        "label_target": "TARGET",
+        "target_right": "Right orb",
+        "target_left": "Left orb",
+        "bay": "GRID BAY · 12 ROUNDS",
+        "status_ready": "READY",
+        "status_recording": "RECORDING",
+        "status_feedback": "RESULT",
+        "status_done": "DONE",
+        "prompt_right": "Move the crosshair to the right orb",
+        "prompt_left": "Move the crosshair to the left orb",
+        "prompt_sub": "Flick naturally and hold still — the round ends on its own",
+        "prompt_hold": "Hold still",
+        "prompt_hold_sub": "Recording this flick",
+        "hint_esc": "ESC  EXIT CALIBRATION",
+        "feedback_hit": "On target · {err:+.1f}°",
+        "feedback_high": "Overshoot {err:+.1f}° · Too high",
+        "feedback_low": "Undershoot {err:+.1f}° · Too low",
+        "feedback_next": "Next round starting",
+        "feedback_final": "All 12 flicks recorded — summarizing",
+        "feedback_retry": "Invalid flick · Retrying round",
+        "feedback_retry_sub": "Flick from the start orb to the target orb and hold still",
+        "summary_kicker": "C A L I B R A T I O N  C O M P L E T E",
+        "summary_title": "Baseline Complete",
+        "summary_high_dpi": "DPI is too high",
+        "summary_high_sens": "Sensitivity is too high",
+        "summary_low_dpi": "DPI is too low",
+        "summary_low_sens": "Sensitivity is too low",
+        "summary_match": "This setting fits you",
+        "summary_desc_high": "Your flicks consistently overshoot — lower the setting.",
+        "summary_desc_low": "Your flicks consistently undershoot — raise the setting.",
+        "summary_desc_match": "Overshoot and undershoot balance out. Keep this setting.",
+        "summary_meta": "{rounds} flicks · median of the last {used}",
+        "summary_counts": "COUNTS/360",
+        "summary_sens": "Suggested sens",
+        "summary_dpi": "Suggested DPI",
+        "summary_cm360": "cm/360  {cm:.2f} · derived from entered DPI",
+        "summary_ci": "Spread ±{ci:.1f}%",
+        "summary_retest": "High spread (±{ci:.1f}%) — consider recalibrating",
+        "summary_footer": "Left click or ESC to return",
+    },
+}
+
+
+def normalize_language(lang):
+    return lang if lang in TEXTS else "en_US"
+
+
+def text(lang, key, **kwargs):
+    catalog = TEXTS.get(lang) or TEXTS["en_US"]
+    value = catalog.get(key) or TEXTS["en_US"].get(key) or key
+    return value.format(**kwargs) if kwargs else value

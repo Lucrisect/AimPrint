@@ -78,6 +78,17 @@ def range_command(sens):
     return sys.executable, ["-m", "src.range"] + args, root
 
 
+def calib_command(sens, dpi, lang):
+    """构造标定引导进程：返回 (程序, 参数, 工作目录)。"""
+    args = ["--sens", f"{sens:.6g}", "--lang", lang]
+    if dpi is not None:
+        args += ["--dpi", f"{dpi:.6g}"]
+    if is_compiled():
+        return os.path.abspath(sys.argv[0]), ["--calibrate"] + args, None
+    root = os.path.dirname(os.path.abspath(__file__))
+    return sys.executable, ["-m", "src.calib"] + args, root
+
+
 def make_boot():
     """开机自检页：默认走 GPU 渲染，环境变量关掉或 GL 起不来时回退软件版。"""
     from src.ui.boot_gl import BootGLView
@@ -104,6 +115,11 @@ def main():
         # 训练场模式：不导入 Qt，直接把窗口交给 Panda3D
         from src.range.launch import main as range_main
         range_main([arg for arg in argv if arg != "--range"])
+        return
+    if "--calibrate" in argv:
+        # 标定引导模式：同样是独立的 Panda3D 全屏进程
+        from src.calib.launch import main as calib_main
+        calib_main([arg for arg in argv if arg != "--calibrate"])
         return
 
     from PySide6.QtCore import QProcess, QTimer
@@ -193,6 +209,7 @@ def main():
         window.update()
 
     range_proc = None
+    calib_proc = None
 
     def restore_window():
         window.show()
@@ -235,6 +252,42 @@ def main():
         window.hide()
         proc.start(program, args)
 
+    def on_calib_failed(proc):
+        nonlocal calib_proc
+        if proc is calib_proc:
+            calib_proc = None
+        restore_window()
+        main_view.show_notice("home.notice_calib_failed")
+
+    def on_calib_finished(proc, code, status):
+        nonlocal calib_proc
+        if proc is not calib_proc:
+            return
+        calib_proc = None
+        restore_window()
+        main_view.refresh_baseline()
+        crashed = status == QProcess.ExitStatus.CrashExit or code != 0
+        if crashed:
+            main_view.show_notice("home.notice_calib_failed")
+
+    def start_calibration(sens, dpi):
+        # 另起进程进入全屏标定引导；主窗口先让开，结束后恢复并刷新基准
+        nonlocal calib_proc
+        if calib_proc is not None and calib_proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        program, args, workdir = calib_command(sens, dpi, i18n.get_language())
+        proc = QProcess(window)
+        if workdir:
+            proc.setWorkingDirectory(workdir)
+        proc.finished.connect(lambda c, st: on_calib_finished(proc, c, st))
+        proc.errorOccurred.connect(
+            lambda err: on_calib_failed(proc)
+            if err == QProcess.ProcessError.FailedToStart else None)
+        calib_proc = proc
+        main_view.show_notice(None)
+        window.hide()
+        proc.start(program, args)
+
     def on_section_requested(source, key):
         if source is settings_view and key == "about":
             open_about()
@@ -245,6 +298,7 @@ def main():
     boot.finished.connect(enter_main)
     main_view.settings_requested.connect(open_settings)
     main_view.range_requested.connect(start_range)
+    main_view.calibration_requested.connect(start_calibration)
     settings_view.back_requested.connect(open_main)
     about_view.back_requested.connect(open_main)
     about_view.update_requested.connect(open_update)

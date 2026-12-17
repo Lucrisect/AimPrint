@@ -1,0 +1,250 @@
+"""
+app
+标定引导独立程序（Panda3D，不依赖 Qt）：全屏第一人称方格场景，
+锁定鼠标按当前灵敏度转视角，跟随引导在左右两球之间甩动并停住，
+12 轮后给出偏差方向、建议灵敏度/DPI 与离散度。
+
+Copyright (c) 2026 Lucrisect · github.com/Lucrisect
+"""
+
+import math
+import os
+import time
+
+from panda3d.core import Filename, Vec3, WindowProperties
+from direct.showbase.ShowBase import ShowBase
+
+from src.calib.hud import CalibHud
+from src.calib.render import CalibRenderer
+from src.calib.scene import CalibScene
+from src.calib.session import (BALL_ANGLE_RADIUS, M_YAW, CalibrationSession)
+from src.core import calib_store
+from src.range.scene import CAMERA_POS, ViewModel
+
+DEFAULT_SENS = 2.0
+DEFAULT_FOV = 90.0
+MOUSE_DELTA_CLAMP = 600
+PITCH_LIMIT = 25.0
+
+
+def _load_font(loader, filename):
+    """加载 Windows 系统字体；Panda3D 的虚拟文件系统区分大小写。"""
+    for windir in ("C:/Windows", os.environ.get("WINDIR", "C:/Windows")):
+        path = os.path.join(windir, "Fonts", filename)
+        if not os.path.exists(path):
+            continue
+        try:
+            font = loader.loadFont(str(Filename.fromOsSpecific(path)))
+        except Exception:
+            continue
+        if font is not None and font.isValid():
+            return font
+    return None
+
+
+class CalibApp(ShowBase):
+    def __init__(self, sens=None, dpi=None, lang="zh_CN",
+                 lock_mouse=True, fov=DEFAULT_FOV):
+        super().__init__()
+        self.disableMouse()
+
+        self.sens = float(sens) if (sens is not None and sens > 0) else DEFAULT_SENS
+        self.dpi = float(dpi) if (dpi is not None and dpi > 0) else None
+        self._lang = lang
+        self._lock_enabled = bool(lock_mouse)
+        self._t0 = time.perf_counter()
+        self._heading = 0.0
+        self._pitch = 0.0
+        self._locked = False
+        self._center = (0, 0)
+        self._skip_mouse = 0
+
+        self._setup_appearance(fov)
+        self._setup_fonts()
+        if self._lang == "zh_CN" and not self._cjk_ok:
+            self._lang = "en_US"
+
+        self.scene = CalibScene(self.render, self.loader)
+        self.viewmodel = ViewModel(self.camera, self.loader)
+        self.renderer = CalibRenderer(self, self.viewmodel)
+        self.session = CalibrationSession(self.sens, self.dpi)
+        self.hud = CalibHud(self, self._font_label, self._font_mono,
+                            self._font_ui, self._lang,
+                            self.sens, self.dpi, self.session.total_rounds)
+
+        self.accept("escape", self._quit)
+        self.accept("mouse1", self._on_click)
+        self.accept("window-event", self._on_window_event)
+        self.taskMgr.add(self._tick, "calib-tick")
+        self._start_session()
+
+    # ---------- 初始化 ----------
+
+    def _now(self):
+        return time.perf_counter()
+
+    def _start_session(self):
+        now = self._now()
+        self._heading = 0.0
+        self._pitch = 0.0
+        self._apply_camera()
+        plan = self.session.start(now, 0.0, 0.0)
+        self.scene.place_round(plan.direction, plan.angle)
+        self.hud.start_round(plan, 0, self.session.total_rounds)
+
+    def _setup_appearance(self, fov):
+        self.setBackgroundColor(0.010, 0.012, 0.018, 1.0)
+        self.camLens.setFov(fov)
+        self.camLens.setNearFar(0.05, 90.0)
+
+    def _setup_fonts(self):
+        self._font_mono = _load_font(self.loader, "consola.ttf")
+        self._font_bold = _load_font(self.loader, "consolab.ttf") or self._font_mono
+        self._font_label = _load_font(self.loader, "bahnschrift.ttf") or self._font_bold
+        self._font_ui = _load_font(self.loader, "msyh.ttc")
+        self._cjk_ok = self._font_ui is not None
+
+    # ---------- 鼠标与窗口 ----------
+
+    def _lock_mouse(self, force=False):
+        if (not force and not self._lock_enabled) or self._locked:
+            return
+        self._locked = True
+        try:
+            props = WindowProperties()
+            props.setMouseMode(WindowProperties.M_confined)
+            props.setCursorHidden(True)
+            self.win.requestProperties(props)
+            self._center = (self.win.getXSize() // 2, self.win.getYSize() // 2)
+            self.win.movePointer(0, self._center[0], self._center[1])
+            self._skip_mouse = 2
+        except Exception:
+            self._locked = False
+
+    def release_mouse(self):
+        """恢复系统光标与普通鼠标模式；退出或失焦时都必须走到这里。"""
+        self._locked = False
+        try:
+            props = WindowProperties()
+            props.setMouseMode(WindowProperties.M_absolute)
+            props.setCursorHidden(False)
+            self.win.requestProperties(props)
+        except Exception:
+            pass
+
+    def _on_window_event(self, win):
+        if win != self.win:
+            return
+        props = win.getProperties()
+        active = (bool(props.getOpen()) and bool(props.getForeground())
+                  and not bool(props.getMinimized()))
+        if active and self._lock_enabled and not self._locked:
+            self._lock_mouse()
+        elif not active and self._locked:
+            self.release_mouse()
+
+    def _poll_mouse(self):
+        """把系统指针留在窗口中心，返回这一帧的相对鼠标增量（counts）。"""
+        if not self._locked:
+            return 0.0, 0.0
+        center_x, center_y = self._center
+        if self._skip_mouse > 0:
+            self.win.movePointer(0, center_x, center_y)
+            self._skip_mouse -= 1
+            return 0.0, 0.0
+        pointer = self.win.getPointer(0)
+        dx = pointer.getX() - center_x
+        dy = pointer.getY() - center_y
+        if dx == 0 and dy == 0:
+            return 0.0, 0.0
+        self.win.movePointer(0, center_x, center_y)
+        dx = max(-MOUSE_DELTA_CLAMP, min(MOUSE_DELTA_CLAMP, dx))
+        dy = max(-MOUSE_DELTA_CLAMP, min(MOUSE_DELTA_CLAMP, dy))
+        return float(dx), float(dy)
+
+    def _apply_camera(self):
+        self.camera.setPos(CAMERA_POS)
+        self.camera.setHpr(self._heading, self._pitch, 0.0)
+
+    # ---------- 输入事件 ----------
+
+    def _on_click(self):
+        if self.session.state == "done":
+            self._quit()
+
+    def _quit(self):
+        self._lock_enabled = False
+        self.release_mouse()
+        self.userExit()
+
+    # ---------- 投影 ----------
+
+    def _project_x(self, world_pos):
+        """世界坐标投影到 aspect2d 的 x 坐标；用于把引导箭头放在两球中间。"""
+        local = self.cam.getRelativePoint(self.render, world_pos)
+        if local[1] <= 0.05:
+            return 0.0
+        half = math.radians(self.camLens.getHfov() * 0.5)
+        ndc = local[0] / (local[1] * math.tan(half))
+        return max(-1.0, min(1.0, ndc)) * self.getAspectRatio()
+
+    # ---------- 主循环 ----------
+
+    def _tick(self, task):
+        if (self._lock_enabled and not self._locked and
+                self.win.getProperties().getForeground()):
+            self._lock_mouse()
+        dx, dy = self._poll_mouse()
+        accepting = self.session.accepts_input
+        if accepting and (dx != 0.0 or dy != 0.0):
+            step = self.sens * M_YAW
+            self._heading -= dx * step
+            self._pitch -= dy * step
+            self._pitch = max(-PITCH_LIMIT, min(PITCH_LIMIT, self._pitch))
+            self._apply_camera()
+
+        now = self._now()
+        event = self.session.tick(now, self._heading, self._pitch,
+                                  dx if accepting else 0.0,
+                                  dy if accepting else 0.0)
+        if event == "new_round":
+            self._heading = 0.0
+            self._pitch = 0.0
+            self._apply_camera()
+            plan = self.session.plan
+            self.scene.place_round(plan.direction, plan.angle)
+            self.hud.start_round(plan, self.session.round_index,
+                                 self.session.total_rounds)
+        elif event == "round_end":
+            result = self.session.last_result
+            self.scene.flash(now - self._t0)
+            self.hud.show_feedback(result, self.session.feedback_kind)
+        elif event == "done":
+            self._save_result(self.session.summary)
+            self.hud.show_summary(self.session.summary)
+            self.scene.set_hot(False)
+            self.hud.set_crosshair_hot(False)
+
+        if self.session.state == "tracking":
+            self.hud.set_tracking()
+
+        live = self.session.live_error(self._heading, self._pitch)
+        hot = bool(live is not None and live[2] <= BALL_ANGLE_RADIUS)
+        self.scene.set_hot(hot)
+        self.hud.set_crosshair_hot(hot)
+
+        t = now - self._t0
+        self.scene.update(t)
+        self.viewmodel.update(t)
+        self.renderer.update()
+        visible = self.session.state == "waiting"
+        plan = self.session.plan
+        self.hud.update_arrow(t, self._project_x(self.scene.midpoint()),
+                              plan.direction if plan else 1, visible)
+        return task.cont
+
+    def _save_result(self, summary):
+        try:
+            calib_store.save_result(summary.as_dict())
+        except OSError as error:
+            print(f"[calib] 保存标定结果失败：{error}")

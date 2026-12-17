@@ -16,7 +16,7 @@ from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
                            QPainter, QPainterPath, QPen, QRadialGradient)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
-from src.core import settings
+from src.core import calib_store, settings
 from src.core.i18n import tr
 from src.ui import theme
 from src.ui.widgets import LinkButton, RowButton, ui_font
@@ -121,6 +121,7 @@ class MainView(QWidget):
         self._switch_value = None
         self._switch_prev = 0
         self._notice_key = None
+        self._baseline = calib_store.load_result()
         self._clock = QElapsedTimer()
         self._last = 0.0
         self._timer = QTimer(self)
@@ -287,13 +288,33 @@ class MainView(QWidget):
             return
 
         settings.save_calibration_start(sens, dpi)
-        self._notice_key = "home.calib_pending"
+        self._notice_key = "home.calib_starting"
         self.update()
         self.calibration_requested.emit(sens, dpi)
 
     def _load_baseline(self):
-        """最近一次标定结果；标定引擎接入后从本地数据读取，目前尚无数据。"""
-        return None
+        """最近一次标定结果：读本地保存的汇总，转成面板需要的字段。"""
+        data = self._baseline
+        if not isinstance(data, dict):
+            return None
+        counts = data.get("counts360")
+        if counts is None:
+            return None
+        try:
+            counts = float(counts)
+        except (TypeError, ValueError):
+            return None
+        return {
+            "counts": counts,
+            "sens": data.get("suggested_sens"),
+            "cm360": data.get("cm360"),
+            "last": data.get("finished_label"),
+        }
+
+    def refresh_baseline(self):
+        """标定进程结束后重新读取本地结果并刷新基准面板。"""
+        self._baseline = calib_store.load_result()
+        self.update()
 
     # ---------- 首屏显隐与动画 ----------
 
