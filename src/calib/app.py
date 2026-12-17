@@ -25,6 +25,7 @@ DEFAULT_SENS = 2.0
 DEFAULT_FOV = 90.0
 MOUSE_DELTA_CLAMP = 600
 PITCH_LIMIT = 25.0
+SUCCESS_HOLD = 1.0
 
 
 def _load_font(loader, filename):
@@ -58,6 +59,8 @@ class CalibApp(ShowBase):
         self._locked = False
         self._center = (0, 0)
         self._skip_mouse = 0
+        self._resolved = False
+        self._finish_at = None
 
         self._setup_appearance(fov)
         self._setup_fonts()
@@ -72,8 +75,10 @@ class CalibApp(ShowBase):
                             self._font_ui, self._lang,
                             self.sens, self.dpi, self.session.total_rounds)
 
-        self.accept("escape", self._quit)
+        self.accept("escape", self._on_escape)
+        self.accept("enter", self._on_enter)
         self.accept("mouse1", self._on_click)
+        self.accept("mouse3", self._on_right_click)
         self.accept("window-event", self._on_window_event)
         self.taskMgr.add(self._tick, "calib-tick")
         self._start_session()
@@ -90,7 +95,8 @@ class CalibApp(ShowBase):
         self._apply_camera()
         plan = self.session.start(now, 0.0, 0.0)
         self.scene.place_round(plan.direction, plan.angle)
-        self.hud.start_round(plan, 0, self.session.total_rounds)
+        self.hud.start_round(plan, 0, self.session.total_rounds,
+                             self.session.sens)
 
     def _setup_appearance(self, fov):
         self.setBackgroundColor(0.010, 0.012, 0.018, 1.0)
@@ -138,7 +144,8 @@ class CalibApp(ShowBase):
         props = win.getProperties()
         active = (bool(props.getOpen()) and bool(props.getForeground())
                   and not bool(props.getMinimized()))
-        if active and self._lock_enabled and not self._locked:
+        if (active and self._lock_enabled and not self._locked
+                and self.session.state != "done"):
             self._lock_mouse()
         elif not active and self._locked:
             self.release_mouse()
@@ -168,9 +175,47 @@ class CalibApp(ShowBase):
 
     # ---------- 输入事件 ----------
 
+    def _mouse_pos(self):
+        """系统光标位置转到 aspect2d 坐标（与汇总页按钮同一坐标系）。"""
+        watcher = self.mouseWatcherNode
+        if watcher is None or not watcher.hasMouse():
+            return None, None
+        aspect = self.getAspectRatio()
+        return float(watcher.getMouseX()) * aspect, float(watcher.getMouseY())
+
     def _on_click(self):
+        if self.session.state != "done" or self._finish_at is not None:
+            return
+        x, z = self._mouse_pos()
+        kind = self.hud.hit_button(x, z)
+        if kind == "apply":
+            self._apply_and_quit()
+        elif kind == "exit":
+            self._quit()
+
+    def _on_enter(self):
+        if self.session.state == "done" and self.hud.has_button("apply"):
+            self._apply_and_quit()
+
+    def _on_right_click(self):
         if self.session.state == "done":
             self._quit()
+
+    def _on_escape(self):
+        # 未完成时退出标定；汇总页按 ESC 等同“暂不设置”，不写标定值
+        self._quit()
+
+    def _apply_and_quit(self):
+        """汇总页确认：把建议值写为标定值，显示成功约 1 秒后退出。"""
+        if (self.session.state != "done" or self._resolved
+                or self._finish_at is not None):
+            return
+        if not self._save_result(self.session.summary):
+            self.hud.show_save_failed()
+            return
+        self._resolved = True
+        self._finish_at = self._now() + SUCCESS_HOLD
+        self.hud.show_success()
 
     def _quit(self):
         self._lock_enabled = False
@@ -191,19 +236,25 @@ class CalibApp(ShowBase):
     # ---------- 主循环 ----------
 
     def _tick(self, task):
-        if (self._lock_enabled and not self._locked and
-                self.win.getProperties().getForeground()):
+        if (self._lock_enabled and not self._locked
+                and self.session.state != "done"
+                and self.win.getProperties().getForeground()):
             self._lock_mouse()
         dx, dy = self._poll_mouse()
         accepting = self.session.accepts_input
         if accepting and (dx != 0.0 or dy != 0.0):
-            step = self.sens * M_YAW
+            # 用当前生效的灵敏度换算视角：每组结束后可能已被调整
+            step = self.session.sens * M_YAW
             self._heading -= dx * step
             self._pitch -= dy * step
             self._pitch = max(-PITCH_LIMIT, min(PITCH_LIMIT, self._pitch))
             self._apply_camera()
 
         now = self._now()
+        if self._finish_at is not None and now >= self._finish_at:
+            self._finish_at = None
+            self._quit()
+            return task.done
         event = self.session.tick(now, self._heading, self._pitch,
                                   dx if accepting else 0.0,
                                   dy if accepting else 0.0)
@@ -214,19 +265,22 @@ class CalibApp(ShowBase):
             plan = self.session.plan
             self.scene.place_round(plan.direction, plan.angle)
             self.hud.start_round(plan, self.session.round_index,
-                                 self.session.total_rounds)
+                                 self.session.total_rounds, self.session.sens)
         elif event == "round_end":
-            result = self.session.last_result
             self.scene.flash(now - self._t0)
-            self.hud.show_feedback(result, self.session.feedback_kind)
+            self.hud.show_feedback(self.session)
         elif event == "done":
-            self._save_result(self.session.summary)
+            # 汇总页释放鼠标，交给用户用光标点击按钮；确认/退出后退出
+            self.release_mouse()
             self.hud.show_summary(self.session.summary)
             self.scene.set_hot(False)
             self.hud.set_crosshair_hot(False)
 
         if self.session.state == "tracking":
             self.hud.set_tracking()
+        if self.session.state == "done" and self._finish_at is None:
+            mx, mz = self._mouse_pos()
+            self.hud.set_hover(self.hud.hit_button(mx, mz))
 
         live = self.session.live_error(self._heading, self._pitch)
         hot = bool(live is not None and live[2] <= BALL_ANGLE_RADIUS)
@@ -244,7 +298,11 @@ class CalibApp(ShowBase):
         return task.cont
 
     def _save_result(self, summary):
+        payload = summary.as_dict()
+        payload["applied"] = True
         try:
-            calib_store.save_result(summary.as_dict())
+            calib_store.save_result(payload)
         except OSError as error:
             print(f"[calib] 保存标定结果失败：{error}")
+            return False
+        return True

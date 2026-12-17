@@ -1,9 +1,9 @@
 """
 session
 标定引导的测量状态机（纯 Python，不依赖 Panda3D）：
-12 轮左右交替跟转，每轮从起始小球甩向目标小球，记录整段轨迹；
-停稳（或超时）后结算本轮偏差，过冲说明灵敏度/DPI 偏高，欠冲说明偏低；
-剔除前 2 轮，取剩余样本中位数并给出建议灵敏度、建议 DPI 与离散度。
+12 轮分 4 组、每组 3 轮左右交替跟转。每组结束按组内中位数判断当前灵敏度
+偏高 / 偏低 / 合适：偏高偏低就把灵敏度调到本组推算值，合适则保持，下一组
+按新值继续验证；全部结束后以最后一组的结论为准给出最终建议值。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -15,9 +15,14 @@ from dataclasses import dataclass, field
 M_YAW = 0.022
 
 TOTAL_ROUNDS = 12
+# 每组轮数：一组测出结论，下一组用调整后的值验证
+BLOCK_SIZE = 3
 DROP_ROUNDS = 2
-# 每对左右共用一个角度，共 6 个角度：覆盖近、中、远三种距离，避免只适应单一幅度
-ROUND_ANGLES = (24.0, 30.0, 20.0, 34.0, 26.0, 32.0)
+# 每组三个角度覆盖近中远；12 轮里每个角度左右各出现一次（方向按奇偶交替）
+ROUND_ANGLES = (24.0, 20.0, 30.0,
+                24.0, 20.0, 30.0,
+                34.0, 32.0, 26.0,
+                34.0, 32.0, 26.0)
 
 # 目标小球角半径（度）：准星落进这个圆内算命中
 BALL_ANGLE_RADIUS = 1.15
@@ -37,6 +42,24 @@ RETRY_TIME = 0.70
 # 判定"合适"的相对偏差带；离散度超过该比例提示重测
 MATCH_TOL = 0.035
 CI_LIMIT_PCT = 3.0
+# 推算出的灵敏度落在这个区间之外时截断，避免异常动作给出离谱的值
+SENS_MIN = 0.05
+SENS_MAX = 20.0
+
+
+def _round_sens(value):
+    """建议灵敏度的取值精度：不小于 1 保留两位小数，小于 1 保留三位。"""
+    value = max(SENS_MIN, min(SENS_MAX, float(value)))
+    return round(value, 2) if value >= 1.0 else round(value, 3)
+
+
+def _verdict_for(ratio):
+    """跟转比例的中位数落在容差带内算合适。"""
+    if ratio > 1.0 + MATCH_TOL:
+        return "high"
+    if ratio < 1.0 - MATCH_TOL:
+        return "low"
+    return "match"
 
 
 @dataclass(frozen=True)
@@ -77,18 +100,22 @@ class RoundResult:
     valid: bool
     duration: float
     reason: str
+    sens: float = 0.0
+    block: int = 0
     samples: list = field(default_factory=list, repr=False)
 
     @property
     def suggestion(self):
-        """本轮推算的缩放系数：<1 说明当前偏高需要降低，>1 说明偏低。"""
-        if not self.valid or self.turned <= 0.0:
+        """按本轮结果推算的灵敏度：与本轮所用灵敏度无关，都是对目标值的估计。"""
+        if not self.valid or self.turned <= 0.0 or self.sens <= 0.0:
             return None
-        return self.angle / self.turned
+        return self.sens * self.angle / self.turned
 
     def as_dict(self):
         return {
             "index": self.index,
+            "block": self.block,
+            "sens": round(self.sens, 4),
             "direction": "right" if self.direction > 0 else "left",
             "angle": round(self.angle, 3),
             "counts": round(self.counts, 1),
@@ -105,6 +132,37 @@ class RoundResult:
 
 
 @dataclass
+class BlockResult:
+    """一组（默认 3 轮）的结论：本组使用的灵敏度、判定与下一组取值。"""
+    index: int
+    sens: float
+    ratio_median: float
+    counts360: float
+    verdict: str
+    suggested_sens: float
+    next_sens: float
+    adjusted: bool
+    rounds: list = field(default_factory=list, repr=False)
+
+    @property
+    def deviation_pct(self):
+        return abs(self.ratio_median - 1.0) * 100.0
+
+    def as_dict(self):
+        return {
+            "index": self.index,
+            "sens": round(self.sens, 4),
+            "ratio_median": round(self.ratio_median, 4),
+            "counts360": round(self.counts360, 2),
+            "verdict": self.verdict,
+            "suggested_sens": round(self.suggested_sens, 4),
+            "next_sens": round(self.next_sens, 4),
+            "adjusted": self.adjusted,
+            "rounds": [r.index for r in self.rounds],
+        }
+
+
+@dataclass
 class CalibrationSummary:
     sens: float
     dpi: object
@@ -115,11 +173,13 @@ class CalibrationSummary:
     ci_pct: float
     ratio_median: float
     verdict: str
+    verified: bool
     suggested_sens: float
     suggested_dpi: object
     cm360: object
     retest: bool
     rounds: list = field(default_factory=list)
+    blocks: list = field(default_factory=list)
 
     def as_dict(self):
         return {
@@ -132,11 +192,14 @@ class CalibrationSummary:
             "ci_pct": round(self.ci_pct, 2),
             "ratio_median": round(self.ratio_median, 4),
             "verdict": self.verdict,
+            "verified": self.verified,
             "suggested_sens": round(self.suggested_sens, 4),
             "suggested_dpi": self.suggested_dpi,
             "cm360": self.cm360,
             "retest": self.retest,
             "rounds": self.rounds,
+            "blocks": [b.as_dict() if isinstance(b, BlockResult) else b
+                       for b in self.blocks],
         }
 
 
@@ -151,42 +214,52 @@ def _median(values):
     return (ordered[mid - 1] + ordered[mid]) * 0.5
 
 
-def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS):
-    """汇总全部轮次：过滤无效动作、剔除前 2 轮、取中位数并给出建议值。"""
+def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None):
+    """汇总全部轮次：最终建议值以最后一组的结论为准，离散度取后 10 次估算。"""
+    blocks = list(blocks or [])
     valid = [r for r in results if r.valid and r.counts360 > 0.0]
     usable = valid[DROP_ROUNDS:] if len(valid) > DROP_ROUNDS else valid
     if not usable:
         usable = valid
     counts_values = [r.counts360 for r in usable]
-    counts360 = _median(counts_values) if counts_values else 0.0
-    ratio_median = _median([r.ratio for r in usable]) if usable else 0.0
-    if len(counts_values) > 1 and counts360 > 0.0:
-        mad = _median([abs(v - counts360) for v in counts_values])
+    counts_median = _median(counts_values) if counts_values else 0.0
+    if len(counts_values) > 1 and counts_median > 0.0:
+        mad = _median([abs(v - counts_median) for v in counts_values])
         sigma = 1.4826 * mad
-        ci_pct = 100.0 * 1.96 * sigma / (math.sqrt(len(counts_values)) * counts360)
+        ci_pct = 100.0 * 1.96 * sigma / (math.sqrt(len(counts_values)) * counts_median)
     else:
         ci_pct = 0.0
 
-    if counts360 > 0.0:
-        suggested_sens = 360.0 / (counts360 * M_YAW)
+    last = blocks[-1] if blocks else None
+    if last is not None:
+        verdict = last.verdict
+        ratio_median = last.ratio_median
+        verified = verdict == "match"
+        # 最后一组验证合适就采用该值；仍偏离就用最后一组的推算值修正
+        suggested_sens = _round_sens(last.sens if verified else last.suggested_sens)
+    elif usable and counts_median > 0.0:
+        ratio_median = _median([r.ratio for r in usable])
+        verdict = _verdict_for(ratio_median)
+        verified = False
+        suggested_sens = _round_sens(360.0 / (counts_median * M_YAW))
     else:
-        suggested_sens = sens
+        ratio_median = 0.0
+        verdict = "match"
+        verified = False
+        suggested_sens = float(sens)
+
+    # counts/360 与建议灵敏度保持同一口径，主界面上的等价换算才对得上
+    if counts_median > 0.0 or last is not None:
+        counts360 = 360.0 / (suggested_sens * M_YAW)
+    else:
+        counts360 = 0.0
+
     suggested_dpi = None
     if dpi:
         suggested_dpi = round(dpi * suggested_sens / sens) if sens > 0 else None
     cm360 = None
     if dpi and counts360 > 0.0:
         cm360 = round(counts360 / dpi * 2.54, 2)
-
-    if not usable or counts360 <= 0.0:
-        # 没有可用样本时不臆断偏高或偏低，保持当前设置
-        verdict = "match"
-    elif ratio_median > 1.0 + MATCH_TOL:
-        verdict = "high"
-    elif ratio_median < 1.0 - MATCH_TOL:
-        verdict = "low"
-    else:
-        verdict = "match"
 
     return CalibrationSummary(
         sens=float(sens),
@@ -198,11 +271,13 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS):
         ci_pct=ci_pct,
         ratio_median=ratio_median,
         verdict=verdict,
+        verified=verified,
         suggested_sens=suggested_sens,
         suggested_dpi=suggested_dpi,
         cm360=cm360,
         retest=ci_pct > CI_LIMIT_PCT,
         rounds=[r.as_dict() for r in results],
+        blocks=blocks,
     )
 
 
@@ -210,12 +285,14 @@ class CalibrationSession:
     """一次完整标定的回合推进器；每帧调用 tick 传入视角与鼠标增量。"""
 
     def __init__(self, sens, dpi=None, total_rounds=TOTAL_ROUNDS,
-                 angles=ROUND_ANGLES):
+                 angles=ROUND_ANGLES, block_size=BLOCK_SIZE):
         if sens is None or not math.isfinite(sens) or sens <= 0:
             raise ValueError("sens must be a positive number")
-        self.sens = float(sens)
+        self.start_sens = float(sens)
+        self.sens = self.start_sens
         self.dpi = float(dpi) if dpi else None
         self.total_rounds = max(1, int(total_rounds))
+        self.block_size = max(1, int(block_size))
         self.angles = tuple(angles) if angles else ROUND_ANGLES
         self.state = "idle"
         self.round_index = 0
@@ -236,18 +313,41 @@ class CalibrationSession:
         self.total_dx = 0.0
         self.total_dy = 0.0
         self.abs_motion = 0.0
+        self.blocks = []
+        self.last_block = None
+        self.next_sens = self.start_sens
+        self.block_sens = self.start_sens
+        self._block_rounds = []
 
     @property
     def accepts_input(self):
         return self.state in ("waiting", "tracking")
 
+    @property
+    def block_count(self):
+        return int(math.ceil(self.total_rounds / float(self.block_size)))
+
+    @property
+    def block_index(self):
+        return self.round_index // self.block_size
+
+    def is_block_end(self, index=None):
+        """该轮（默认当前轮）是否为一组的最后一轮。"""
+        index = self.round_index if index is None else index
+        return (index + 1) % self.block_size == 0 or index + 1 >= self.total_rounds
+
     def plan_for(self, index):
-        angle = self.angles[(index // 2) % len(self.angles)]
+        angle = self.angles[index % len(self.angles)]
         direction = 1 if index % 2 == 0 else -1
         return RoundPlan(index=index, direction=direction, angle=float(angle))
 
     def start(self, now, heading=0.0, pitch=0.0):
-        """开始第一轮，返回本轮计划；heading/pitch 为本轮初始视角。"""
+        """开始标定，返回第一轮计划；heading/pitch 为本轮初始视角。"""
+        self.sens = self.start_sens
+        self.blocks = []
+        self.last_block = None
+        self.next_sens = self.start_sens
+        self._block_rounds = []
         self.results = []
         self.last_result = None
         self.summary = None
@@ -258,6 +358,10 @@ class CalibrationSession:
 
     def _begin_round(self, now, heading=0.0, pitch=0.0):
         self.plan = self.plan_for(self.round_index)
+        if self.round_index % self.block_size == 0:
+            # 新一组开始：锁定本组使用的灵敏度（可能刚被上一组调整过）
+            self.block_sens = self.sens
+            self._block_rounds = []
         self.state = "waiting"
         self.round_start = now
         self.round_start_heading = float(heading)
@@ -286,6 +390,9 @@ class CalibrationSession:
                     self._finish()
                     return "done"
                 self.round_index += 1
+                if self.round_index % self.block_size == 0:
+                    # 进入下一组：启用上一组给出的灵敏度
+                    self.sens = self.next_sens
                 self._begin_round(now)
                 return "new_round"
             return None
@@ -339,6 +446,7 @@ class CalibrationSession:
 
     def _end_round(self, now, heading, pitch, reason):
         plan = self.plan
+        sens = self.block_sens
         turned = plan.direction * (-(heading - self.round_start_heading))
         error = turned - plan.angle
         vertical = pitch - self.round_start_pitch
@@ -364,11 +472,17 @@ class CalibrationSession:
             valid=valid,
             duration=duration,
             reason=reason,
+            sens=sens,
+            block=self.round_index // self.block_size,
             samples=self.samples,
         )
         self.results.append(result)
         self.last_result = result
         self.state = "feedback"
+        if valid:
+            self._block_rounds.append(result)
+            if self.is_block_end():
+                self._complete_block()
         if not valid:
             self.feedback_kind = "retry"
             self.feedback_until = now + RETRY_TIME
@@ -380,8 +494,40 @@ class CalibrationSession:
             self.feedback_until = now + FEEDBACK_TIME
         return "round_end"
 
+    def _complete_block(self):
+        """结算当前组：按组内中位数判定，并决定下一组使用的灵敏度。"""
+        rounds = list(self._block_rounds)
+        ratio_median = _median([r.ratio for r in rounds])
+        counts360 = _median([r.counts360 for r in rounds])
+        verdict = _verdict_for(ratio_median)
+        if counts360 > 0.0:
+            suggested = _round_sens(360.0 / (counts360 * M_YAW))
+        else:
+            suggested = _round_sens(self.block_sens)
+        if verdict == "match":
+            next_sens = self.block_sens
+            adjusted = False
+        else:
+            next_sens = suggested
+            adjusted = abs(next_sens - self.block_sens) > 1e-9
+        block = BlockResult(
+            index=self.round_index // self.block_size,
+            sens=self.block_sens,
+            ratio_median=ratio_median,
+            counts360=counts360,
+            verdict=verdict,
+            suggested_sens=suggested,
+            next_sens=next_sens,
+            adjusted=adjusted,
+            rounds=rounds,
+        )
+        self.blocks.append(block)
+        self.last_block = block
+        self.next_sens = next_sens
+        return block
+
     def _finish(self):
         self.state = "done"
-        self.summary = summarize(self.results, self.sens, self.dpi,
-                                 self.total_rounds)
+        self.summary = summarize(self.results, self.start_sens, self.dpi,
+                                 self.total_rounds, self.blocks)
         return self.summary

@@ -14,7 +14,7 @@ from direct.gui.OnscreenText import OnscreenText
 from panda3d.core import (NodePath, PNMImage, SamplerState, TextNode, Texture,
                           TransparencyAttrib)
 
-from src.calib.session import BALL_ANGLE_RADIUS, M_YAW
+from src.calib.session import BALL_ANGLE_RADIUS, BLOCK_SIZE, M_YAW, _round_sens
 from src.calib.strings import text as tr_text
 
 REF_HEIGHT = 900.0
@@ -44,7 +44,21 @@ S_SUM_DESC = 0.028
 S_SUM_LABEL = 0.028
 S_SUM_VALUE = 0.064
 S_SUM_SMALL = 0.026
+S_SUM_ASK = 0.038
 S_SUM_FOOT = 0.027
+S_SUM_BUTTON = 0.032
+
+# 汇总页按钮配色（主按钮暖铜填充，次按钮深底描边）
+BTN_PRIMARY = (0.84, 0.58, 0.36, 0.96)
+BTN_PRIMARY_HOVER = (0.98, 0.72, 0.48, 1.0)
+BTN_PRIMARY_TEXT = (0.045, 0.05, 0.06, 1.0)
+BTN_SECONDARY_FILL = (0.12, 0.14, 0.18, 0.94)
+BTN_SECONDARY_HOVER = (0.19, 0.22, 0.27, 0.98)
+BTN_SECONDARY_BORDER = (0.30, 0.34, 0.40, 0.85)
+BTN_SECONDARY_BORDER_HOVER = (0.58, 0.47, 0.39, 0.95)
+BTN_DISABLED = (0.30, 0.32, 0.36, 0.55)
+BTN_DISABLED_BORDER = (0.30, 0.32, 0.36, 0.45)
+BTN_DISABLED_TEXT = (0.55, 0.57, 0.62, 0.60)
 
 MARGIN = 52.0
 ROW_TOPS = (188.0, 216.0, 244.0, 272.0)
@@ -117,6 +131,10 @@ class CalibHud:
         self._cross_hot = False
         self._summary_nodes = []
         self._collect_summary = False
+        self._summary_ask = None
+        self._summary_buttons = {}
+        self._summary_enabled = False
+        self._hover_button = None
         self._progress_nodes = []
 
         aspect = base.getAspectRatio()
@@ -149,22 +167,30 @@ class CalibHud:
             (tr_text(lang, "label_round"), f"01 / {self._total:02d}"),
         )
         self._value_x = left + 250.0 * PX
+        self._sens_node = None
+        self._counts_node = None
+        self._round_node = None
         for index, (label, value) in enumerate(rows):
             top = ROW_TOPS[index]
             self._text(label, left, y(top), S_LABEL, DIM, label_font, TextNode.ALeft)
             node = self._text(value, self._value_x, y(top), S_VALUE, BONE,
                               mono_font, TextNode.ARight, may_change=True)
-            if index == 3:
+            if index == 0:
+                self._sens_node = node
+            elif index == 2:
+                self._counts_node = node
+            elif index == 3:
                 self._round_node = node
 
-        # 12 个进度刻度：已完成、当前、未开始三种亮度
+        # 12 个进度刻度按组分隔：每组 BLOCK_SIZE 格，组间多留一点空隙
         tick_w = 15.0 * PX
         tick_gap = 5.0 * PX
+        block_gap = 7.0 * PX
         tick_y = y(306)
         for index in range(self._total):
-            node = self._image((left + tick_w + index * (tick_w + tick_gap),
-                                0.0, tick_y), (tick_w * 0.5, 1.0, 2.0 * PX),
-                               (1.0, 1.0, 1.0, 0.3))
+            offset = index * (tick_w + tick_gap) + (index // BLOCK_SIZE) * block_gap
+            node = self._image((left + tick_w + offset, 0.0, tick_y),
+                               (tick_w * 0.5, 1.0, 2.0 * PX), (1.0, 1.0, 1.0, 0.3))
             self._progress_nodes.append(node)
 
         # ---------- 右上：场景标签与状态 ----------
@@ -304,7 +330,17 @@ class CalibHud:
         else:
             self._arrow.hide()
 
-    def start_round(self, plan, round_index, total_rounds):
+    def set_sens(self, sens):
+        """左上读数里的当前灵敏度与对应 counts/360；换组调整后由外部调用。"""
+        self._sens = float(sens)
+        if self._sens_node is not None:
+            self._sens_node.setText(f"{self._sens:.2f}")
+        if self._counts_node is not None:
+            self._counts_node.setText(f"{360.0 / (self._sens * M_YAW):.0f}")
+
+    def start_round(self, plan, round_index, total_rounds, sens=None):
+        if sens is not None:
+            self.set_sens(sens)
         self._total = int(total_rounds)
         self._round_node.setText(f"{round_index + 1:02d} / {self._total:02d}")
         direction = tr_text(self._lang, "target_right" if plan.direction > 0
@@ -325,12 +361,44 @@ class CalibHud:
             self._set_prompt(tr_text(self._lang, "prompt_hold"),
                              tr_text(self._lang, "prompt_hold_sub"))
 
-    def show_feedback(self, result, feedback_kind):
+    def show_feedback(self, session):
+        """本轮结算提示：组内轮显示单轮偏差，每组最后一轮改成本组结论。"""
+        result = session.last_result
+        kind = session.feedback_kind
         self._show_arrow(False)
-        self._set_status("done" if feedback_kind == "done" else "feedback")
+        self._set_status("done" if kind == "done" else "feedback")
         if not result.valid:
             self._set_prompt(tr_text(self._lang, "feedback_retry"),
                              tr_text(self._lang, "feedback_retry_sub"), ACCENT)
+            return
+        final = kind == "done"
+        block = session.last_block
+        if (session.is_block_end(result.index) and block is not None
+                and block.index == result.block):
+            index = block.index + 1
+            if block.verdict == "match":
+                key = "feedback_block_ok_final" if final else "feedback_block_ok"
+                main = tr_text(self._lang, key, index=index,
+                               sens=_fmt_sens(block.sens))
+                color = ACCENT
+            else:
+                side = "high" if block.verdict == "high" else "low"
+                pct = block.deviation_pct
+                key = f"feedback_block_{side}_final" if final else f"feedback_block_{side}"
+                if final:
+                    main = tr_text(self._lang, key, index=index, pct=pct)
+                else:
+                    main = tr_text(self._lang, key, index=index, pct=pct,
+                                   sens=_fmt_sens(block.next_sens))
+                color = BONE
+            if final:
+                sub = tr_text(self._lang, "feedback_final")
+            elif block.verdict == "match":
+                sub = tr_text(self._lang, "feedback_block_next")
+            else:
+                sub = tr_text(self._lang, "feedback_block_adjusted")
+            self._set_prompt(main, sub, color)
+            self._update_progress(result.index, done=final)
             return
         err = result.error
         if result.inside:
@@ -342,9 +410,9 @@ class CalibHud:
         else:
             main = tr_text(self._lang, "feedback_low", err=err)
             color = BONE
-        sub_key = "feedback_final" if feedback_kind == "done" else "feedback_next"
+        sub_key = "feedback_final" if final else "feedback_next"
         self._set_prompt(main, tr_text(self._lang, sub_key), color)
-        self._update_progress(result.index, done=(feedback_kind == "done"))
+        self._update_progress(result.index, done=final)
 
     def update_arrow(self, t, screen_x, direction, visible):
         if not visible:
@@ -371,6 +439,10 @@ class CalibHud:
                 except Exception:
                     pass
         self._summary_nodes = []
+        self._summary_ask = None
+        self._summary_buttons = {}
+        self._summary_enabled = False
+        self._hover_button = None
 
     def show_summary(self, summary):
         self._show_arrow(False)
@@ -380,6 +452,7 @@ class CalibHud:
         self._update_progress(self._total, done=True)
         self._clear_summary()
         self._collect_summary = True
+        self._summary_enabled = True
         try:
             self._build_summary(summary)
         finally:
@@ -387,7 +460,7 @@ class CalibHud:
 
     def _build_summary(self, summary):
         pw = 680.0 * PX
-        ph = 532.0 * PX
+        ph = 652.0 * PX
         zc = -0.005
         top = zc + ph * 0.5
         self._image((0.0, 0.0, 0.0), (self._aspect, 1.0, 1.0),
@@ -412,69 +485,210 @@ class CalibHud:
             return top - px * PX
 
         order = _SUMMARY_SORT + 10
-        self._text(tr_text(self._lang, "summary_kicker"), 0.0, ty(50),
+        self._text(tr_text(self._lang, "summary_kicker"), 0.0, ty(42),
                    S_SUM_KICKER, ACCENT, self._label_font, TextNode.ACenter,
                    draw_order=order)
-        self._text(tr_text(self._lang, "summary_title"), 0.0, ty(104),
+        self._text(tr_text(self._lang, "summary_title"), 0.0, ty(88),
                    S_SUM_TITLE, BONE, self._ui_font, TextNode.ACenter,
                    draw_order=order)
 
-        has_dpi = summary.dpi is not None
-        verdict_key = f"summary_{summary.verdict}_{'dpi' if has_dpi else 'sens'}"
-        if summary.verdict == "match":
-            verdict_key = "summary_match"
-        self._text(tr_text(self._lang, verdict_key), 0.0, ty(170),
-                   S_SUM_VERDICT, ACCENT, self._ui_font, TextNode.ACenter,
-                   draw_order=order)
+        # 建议数值：最后一组验证通过用强调色，仍是修正值时用常规色
+        value_color = ACCENT if summary.verified else BONE
+        self._text(tr_text(self._lang, "summary_value",
+                           sens=_fmt_sens(summary.suggested_sens)),
+                   0.0, ty(152), S_SUM_VERDICT, value_color, self._ui_font,
+                   TextNode.ACenter, draw_order=order)
         self._text(tr_text(self._lang, f"summary_desc_{summary.verdict}"),
-                   0.0, ty(208), S_SUM_DESC, DIM, self._ui_font,
+                   0.0, ty(188), S_SUM_DESC, DIM, self._ui_font,
                    TextNode.ACenter, draw_order=order)
 
-        self._image((0.0, 0.0, ty(238)), (pw * 0.5 - 42.0 * PX, 1.0, 0.5 * PX),
+        self._image((0.0, 0.0, ty(214)), (pw * 0.5 - 42.0 * PX, 1.0, 0.5 * PX),
                     EDGE, sort=_SUMMARY_SORT + 2)
 
+        # 四组过程：组号 | 灵敏度变化 | 本组判定
+        x_label = -pw * 0.5 + 48.0 * PX
+        x_mid = -6.0 * PX
+        x_verdict = pw * 0.5 - 48.0 * PX
+        for row, block in enumerate(summary.blocks[:4]):
+            ry = 240.0 + row * 25.0
+            self._text(tr_text(self._lang, "block_label", index=block.index + 1),
+                       x_label, ty(ry), S_SUM_SMALL, FAINT, self._ui_font,
+                       TextNode.ALeft, draw_order=order)
+            if block.adjusted:
+                flow = tr_text(self._lang, "block_adjust",
+                               prev=_fmt_sens(block.sens),
+                               next=_fmt_sens(block.next_sens))
+                flow_color = BONE
+                flow_font = self._mono_font
+            else:
+                flow = tr_text(self._lang, "block_keep",
+                               sens=_fmt_sens(block.sens))
+                flow_color = DIM
+                # 含有中文的字形，不能用等宽西文字体
+                flow_font = self._ui_font
+            self._text(flow, x_mid, ty(ry), S_SUM_SMALL, flow_color,
+                       flow_font, TextNode.ACenter, draw_order=order)
+            verdict_color = ACCENT if block.verdict == "match" else DIM
+            self._text(tr_text(self._lang, f"block_{block.verdict}"),
+                       x_verdict, ty(ry), S_SUM_SMALL, verdict_color,
+                       self._ui_font, TextNode.ARight, draw_order=order)
+
+        self._image((0.0, 0.0, ty(340)), (pw * 0.5 - 42.0 * PX, 1.0, 0.5 * PX),
+                    EDGE, sort=_SUMMARY_SORT + 2)
+
+        # 关键读数：counts/360、建议 DPI（填写了才有）、样本离散
+        has_dpi = summary.dpi is not None
+        spread = tr_text(self._lang, "summary_spread_value", ci=summary.ci_pct)
         if has_dpi:
             cols = (
-                (0.0 - 196.0 * PX, tr_text(self._lang, "summary_counts"),
+                (-196.0 * PX, tr_text(self._lang, "summary_counts"),
                  f"{summary.counts360:.0f}"),
-                (0.0, tr_text(self._lang, "summary_sens"),
-                 _fmt_sens(summary.suggested_sens)),
-                (0.0 + 196.0 * PX, tr_text(self._lang, "summary_dpi"),
-                 f"{summary.suggested_dpi:.0f}"),
+                (0.0, tr_text(self._lang, "summary_dpi"),
+                 f"{summary.suggested_dpi:.0f}" if summary.suggested_dpi is not None
+                 else "—"),
+                (196.0 * PX, tr_text(self._lang, "summary_spread"), spread),
             )
         else:
             cols = (
-                (0.0 - 120.0 * PX, tr_text(self._lang, "summary_counts"),
+                (-140.0 * PX, tr_text(self._lang, "summary_counts"),
                  f"{summary.counts360:.0f}"),
-                (0.0 + 120.0 * PX, tr_text(self._lang, "summary_sens"),
-                 _fmt_sens(summary.suggested_sens)),
+                (140.0 * PX, tr_text(self._lang, "summary_spread"), spread),
             )
         for cx, label, value in cols:
-            self._text(label, cx, ty(282), S_SUM_LABEL, DIM,
+            self._text(label, cx, ty(372), S_SUM_LABEL, DIM,
                        self._ui_font, TextNode.ACenter, draw_order=order)
-            self._text(value, cx, ty(338), S_SUM_VALUE, BONE,
+            self._text(value, cx, ty(420), S_SUM_VALUE, BONE,
                        self._mono_font, TextNode.ACenter, draw_order=order)
 
-        row_y = 372.0
+        row_y = 458.0
         if has_dpi and summary.cm360 is not None:
             self._text(tr_text(self._lang, "summary_cm360", cm=summary.cm360),
                        0.0, ty(row_y), S_SUM_SMALL, DIM, self._ui_font,
                        TextNode.ACenter, draw_order=order)
-            row_y += 28.0
-
+            row_y += 26.0
         if summary.retest:
             self._text(tr_text(self._lang, "summary_retest", ci=summary.ci_pct),
                        0.0, ty(row_y), S_SUM_SMALL, ACCENT, self._ui_font,
                        TextNode.ACenter, draw_order=order)
-        else:
-            self._text(tr_text(self._lang, "summary_ci", ci=summary.ci_pct),
-                       0.0, ty(row_y), S_SUM_SMALL, DIM, self._ui_font,
-                       TextNode.ACenter, draw_order=order)
-        row_y += 28.0
+            row_y += 26.0
         self._text(tr_text(self._lang, "summary_meta",
                            rounds=summary.total_rounds, used=summary.used_count),
                    0.0, ty(row_y), S_SUM_SMALL, FAINT, self._ui_font,
                    TextNode.ACenter, draw_order=order)
-        self._text(tr_text(self._lang, "summary_footer"), 0.0, ty(ph / PX - 30.0),
-                   S_SUM_FOOT, HINT, self._ui_font, TextNode.ACenter,
-                   draw_order=order)
+
+        # 建议值与进入标定时的灵敏度相同：无需再设置，只保留退出按钮
+        same_sens = summary.suggested_sens == _round_sens(summary.sens)
+        ask_key = "summary_ask_same" if same_sens else "summary_ask"
+        self._summary_ask = self._text(
+            tr_text(self._lang, ask_key), 0.0, ty(ph / PX - 98.0),
+            S_SUM_ASK, BONE, self._ui_font, TextNode.ACenter,
+            may_change=True, draw_order=order)
+        button_h = 40.0 * PX
+        button_w = 210.0 * PX
+        button_cy = 594.0  # 距面板顶部的像素位置
+        if same_sens:
+            buttons = (("exit", 0.0, False, "button_exit"),)
+        else:
+            buttons = (
+                ("apply", -115.0, True, "button_apply"),
+                ("exit", 115.0, False, "button_exit"),
+            )
+        for kind, cx_px, primary, key in buttons:
+            cx = cx_px * PX
+            cz = ty(button_cy)
+            border_pad = 1.5 * PX
+            if primary:
+                fill_color = BTN_PRIMARY
+                border_color = BTN_PRIMARY
+                label_color = BTN_PRIMARY_TEXT
+            else:
+                fill_color = BTN_SECONDARY_FILL
+                border_color = BTN_SECONDARY_BORDER
+                label_color = DIM
+            border = self._image((cx, 0.0, cz),
+                                 (button_w * 0.5 + border_pad, 1.0,
+                                  button_h * 0.5 + border_pad),
+                                 border_color, sort=_SUMMARY_SORT + 3)
+            fill = self._image((cx, 0.0, cz),
+                               (button_w * 0.5, 1.0, button_h * 0.5),
+                               fill_color, sort=_SUMMARY_SORT + 4)
+            label = self._text(
+                tr_text(self._lang, key), cx, cz,
+                S_SUM_BUTTON, label_color, self._ui_font, TextNode.ACenter,
+                may_change=True, draw_order=order)
+            self._center_text(label, cx, cz)
+            self._summary_buttons[kind] = {
+                "border": border, "fill": fill, "label": label,
+                "primary": primary,
+                "rect": (cx, cz, button_w * 0.5, button_h * 0.5),
+            }
+
+    def _center_text(self, node, cx, cz):
+        """把文字实际字形包围盒的中心对齐到 (cx, cz)。
+
+        OnscreenText 的 pos 是基线锚点，直接用固定像素偏移补偿会因字体
+        而异；这里读几何包围盒，做水平与垂直两个方向的校准。
+        """
+        bounds = node.getTightBounds()
+        if not bounds:
+            return
+        low, high = bounds
+        mid_x = (low[0] + high[0]) * 0.5
+        mid_z = (low[2] + high[2]) * 0.5
+        x, z = node.getPos()
+        node.setPos(x + (cx - mid_x), z + (cz - mid_z))
+
+    def has_button(self, kind):
+        """汇总页当前是否显示该按钮；没有“设为标定值”时 Enter 不应触发保存。"""
+        return self._summary_enabled and kind in self._summary_buttons
+
+    def hit_button(self, x, z):
+        """汇总页命中测试：输入为 aspect2d 坐标，返回按钮名或 None。"""
+        if not self._summary_enabled or x is None or z is None:
+            return None
+        for kind, button in self._summary_buttons.items():
+            cx, cz, half_w, half_h = button["rect"]
+            if abs(x - cx) <= half_w and abs(z - cz) <= half_h:
+                return kind
+        return None
+
+    def set_hover(self, kind):
+        """更新按钮悬停样式；汇总页退出或成功后不再响应。"""
+        if not self._summary_enabled:
+            kind = None
+        if kind == self._hover_button:
+            return
+        self._hover_button = kind
+        if not self._summary_enabled:
+            return
+        for name, button in self._summary_buttons.items():
+            hovered = name == kind
+            if button["primary"]:
+                color = BTN_PRIMARY_HOVER if hovered else BTN_PRIMARY
+                button["fill"].setColor(*color)
+                button["border"].setColor(*color)
+            else:
+                button["fill"].setColor(
+                    *(BTN_SECONDARY_HOVER if hovered else BTN_SECONDARY_FILL))
+                button["border"].setColor(
+                    *(BTN_SECONDARY_BORDER_HOVER if hovered
+                      else BTN_SECONDARY_BORDER))
+                button["label"].setColor(*(BONE if hovered else DIM))
+
+    def show_success(self):
+        """设为标定值成功：换成成功提示并压暗按钮，等待外部延时退出。"""
+        self._summary_enabled = False
+        self._hover_button = None
+        if self._summary_ask is not None:
+            self._summary_ask.setText(tr_text(self._lang, "summary_applied"))
+            self._summary_ask.setColor(*ACCENT)
+        for button in self._summary_buttons.values():
+            button["fill"].setColor(*BTN_DISABLED)
+            button["border"].setColor(*BTN_DISABLED_BORDER)
+            button["label"].setColor(*BTN_DISABLED_TEXT)
+
+    def show_save_failed(self):
+        """确认写入失败时提示重试；留在汇总页，不退出。"""
+        if self._summary_ask is not None:
+            self._summary_ask.setText(tr_text(self._lang, "summary_ask_failed"))
+            self._summary_ask.setColor(*ACCENT)
