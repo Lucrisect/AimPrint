@@ -54,6 +54,7 @@ GL_UNSIGNED_INT = 0x1405
 
 LIT_STRIDE = 3           # 位置 3
 TEX_STRIDE = 5           # 位置 3 + 纹理坐标 2
+TUNNEL_STRIDE = 8        # 位置 3 + 纹理坐标 2 + 法线 3
 RIFLE_STRIDE = VERTEX_FLOATS              # 位置 3 + 法线 3
 RIFLE_NORMAL_OFFSET = 3 * 4               # 法线在顶点里的字节偏移
 # glDrawElements 的最后一个参数是 void*：这台机器的 PySide6 只认 Py_buffer 或 VoidPtr，
@@ -75,13 +76,25 @@ RIFLE_WORLD = 232.0
 POINT_GUN_SCALE = 150.0
 
 # ---------- 驾驶舱背景 ----------
-# 插入栓内壁是一段真圆柱面：相机在筒里，看到它朝远处收拢。半径与层距按本机机位
-# 算过——近处几层落在画面外，最远那层刚好收进画面边缘，才有「身处筒中」的纵深。
-COCKPIT_Z_NEAR = -400.0
-COCKPIT_Z_FAR = 1200.0
-COCKPIT_RADIUS = 520.0
-COCKPIT_SCREEN_Z = 180.0
+# 背景是一条朝画面里收的矩形隧道：左墙、顶棚、右墙三面平板，地面不画，所以
+# 画面下半部留白，看上去是站在通道里往前看。顶点直接量在相机空间里，隧道口
+# 永远正对镜头——背景是固定的，不跟相机呼吸与拖动一起晃。
+# 近端放在离镜头 300：双壁一路伸到镜头跟前，屏幕两侧永远有墙，收得再紧也不会
+# 露出被切断的口沿；远端 7000 早已被深度雾吃掉，看起来就是一条没有尽头的通道。
+COCKPIT_Z_NEAR = -1500.0
+COCKPIT_Z_FAR = 5200.0
+COCKPIT_HALF_W = 780.0
+COCKPIT_HEIGHT = 560.0
+COCKPIT_FLOOR = 380.0    # 地面在镜头视线以下多少：四周都封上，通道才是完整的方筒
+COCKPIT_TILE = 300.0     # 贴图一格对应的世界长度：板缝与灯带每 300 一环
 COCKPIT_FOG = 0.72
+# 走完时截面收到的比例，横向与竖向分开给：左右双壁比顶棚收得多一点（0.52 / 0.80），
+# 通道还是往中间让，但不至于夹成一条窄缝、把画面两侧全空出来
+COCKPIT_SHRINK_X = 0.52
+COCKPIT_SHRINK_Y = 0.80
+# 内壁的金属反射率（暖钢／铜那一路）与灯带的颜色，片元里按菲涅尔与环境反射用
+COCKPIT_METAL = (0.74, 0.52, 0.35)
+COCKPIT_LAMPS = (1.00, 0.64, 0.38)
 # 主光与补光挂在镜头坐标系上（右 / 上 / 朝向相机 三轴上的权重）：左上一盏暖白做主光，
 # 右前一盏弱冷光把朝镜头的那侧垫起来，避免整枪读成剪影。灯光跟着镜头走，运镜不跳。
 KEY_LIGHT = (-0.55, 0.78, 0.42)
@@ -326,6 +339,80 @@ void main() {
 }
 """
 
+_VS_TUNNEL = """
+#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec3 a_normal;
+uniform mat4 u_mvp;
+out vec3 v_pos;
+out vec2 v_uv;
+out vec3 v_normal;
+void main() {
+    // 顶点本来就在相机空间里：原点就是镜头，所以这里不需要 u_view
+    v_pos = a_pos;
+    v_uv = a_uv;
+    v_normal = a_normal;
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+}
+"""
+
+# 金属隧道：贴图只给「板缝 + 铆钉 + 拉丝」的底，明暗全靠这里算出来的反射。
+# 灯带在空间里按 COCKPIT_TILE 一圈一圈排布、随 u_time 朝镜头扫，反射到壁面上
+# 就是一条条掠过去的高光；再叠菲涅尔，掠射角几乎全反光，金属才有「面」的感觉。
+_FS_TUNNEL = """
+#version 330 core
+in vec3 v_pos;
+in vec2 v_uv;
+in vec3 v_normal;
+
+uniform sampler2D u_tex;
+uniform vec4 u_tint;
+uniform float u_alpha;
+uniform float u_time;
+uniform float u_band;
+uniform vec3 u_metal;
+uniform vec3 u_lamps;
+uniform vec3 u_fog_color;
+uniform vec2 u_fog_range;
+uniform float u_fog_amount;
+out vec4 frag_color;
+
+void main() {
+    vec3 base = texture(u_tex, v_uv).rgb * u_tint.rgb;
+    vec3 n = normalize(v_normal);
+    vec3 v = normalize(-v_pos);
+    float nv = clamp(dot(n, v), 0.001, 1.0);
+
+    // 灯带：沿纵深每 u_band 一圈，随 u_time 走
+    float sweep = (v_pos.z + u_time * 150.0) / u_band * 6.2831853;
+    float line = pow(0.5 + 0.5 * cos(sweep), 26.0);
+    float glow = pow(0.5 + 0.5 * cos(sweep), 3.0);
+
+    // 金属：反射率按菲涅尔抬起来，掠射角几乎全反光
+    vec3 f0 = u_metal;
+    float fres = pow(1.0 - nv, 5.0);
+    vec3 reflectivity = f0 + (1.0 - f0) * fres;
+
+    // 环境反射：按反射方向取「天顶暖光 + 两侧灯槽」
+    vec3 r = reflect(-v, n);
+    float up = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 env = mix(vec3(0.032, 0.021, 0.016), vec3(0.34, 0.21, 0.12), up * up);
+    env += u_lamps * pow(clamp(abs(r.x), 0.0, 1.0), 6.0) * 0.22;
+
+    // 动态高光：灯带扫到的那一段提亮。掠射角才亮（正对着看几乎不反光），
+    // 所以顶棚靠镜头那头是暗的、越往深处越亮，侧壁则是近处一道亮边
+    vec3 sheet = u_lamps * line * (0.10 + 0.90 * fres) * 0.85;
+    vec3 wash = u_lamps * glow * 0.028;
+
+    vec3 color = base * 0.70 + reflectivity * env + sheet + wash;
+    float fog = clamp((v_pos.z - u_fog_range.x)
+                      / max(1.0, u_fog_range.y - u_fog_range.x), 0.0, 1.0);
+    color = mix(color, u_fog_color, fog * u_fog_amount);
+    frag_color = vec4(color, u_alpha);
+}
+"""
+
 _VS_SCREEN = """
 #version 330 core
 layout(location = 0) in vec2 a_pos;
@@ -510,10 +597,12 @@ class BootGLView(QOpenGLWidget):
 
         self._program_lit = None
         self._program_tex = None
+        self._program_tunnel = None
         self._program_rifle = None
         self._program_screen = None
         self._loc_lit = {}
         self._loc_tex = {}
+        self._loc_tunnel = {}
         self._loc_rifle = {}
         self._loc_screen = {}
         self._gl = None
@@ -528,7 +617,6 @@ class BootGLView(QOpenGLWidget):
         self._texture_hazard = None
         self._texture_gun_base = None
         self._texture_cockpit = None
-        self._texture_screen = None
         self._texture_gun_shadow = None
         self._texture_chrome = {}
         self._texture_panels = []
@@ -550,12 +638,13 @@ class BootGLView(QOpenGLWidget):
         self._chrome_quads = {}
         self._gun_base_quad = []
         self._gun_shadow_quad = []
-        # 舱壁是一段圆柱面的顶点流（位置 + uv 交错），构建时算一次
-        self._cockpit_verts = []
-        self._screen_quad = []
+        # 隧道是量在相机空间里的顶点流（位置 + uv），只建一次，逐帧只改纵深
+        self._tunnel_base = []
 
         self._view = QMatrix4x4()
         self._mvp = QMatrix4x4()
+        # 只含投影、不含 view 的一组矩阵：背景隧道拿它画，才不跟相机一起动
+        self._mvp_fixed = QMatrix4x4()
         self._eye = QVector3D()
         self._key_dir = QVector3D(-0.5, 0.7, 0.5)
         self._fill_dir = QVector3D(0.8, 0.2, -0.5)
@@ -743,6 +832,7 @@ class BootGLView(QOpenGLWidget):
             self._gl_info = self._read_gl_info()
             self._program_lit = _compile(_VS_LIT, _FS_LIT)
             self._program_tex = _compile(_VS_TEX, _FS_TEX)
+            self._program_tunnel = _compile(_VS_TUNNEL, _FS_TUNNEL)
             self._program_rifle = _compile(_VS_RIFLE, _FS_RIFLE)
             self._program_screen = _compile(_VS_SCREEN, _FS_SCREEN)
             self._loc_lit = self._locations(self._program_lit, (
@@ -752,6 +842,9 @@ class BootGLView(QOpenGLWidget):
             self._loc_tex = self._locations(self._program_tex, (
                 "u_mvp", "u_view", "u_fog_color", "u_fog_range", "u_fog_amount",
                 "u_tint", "u_tex"))
+            self._loc_tunnel = self._locations(self._program_tunnel, (
+                "u_mvp", "u_tint", "u_alpha", "u_time", "u_band", "u_metal", "u_lamps",
+                "u_fog_color", "u_fog_range", "u_fog_amount", "u_tex"))
             self._loc_rifle = self._locations(self._program_rifle, (
                 "u_mvp", "u_model", "u_view", "u_base_color", "u_metallic", "u_roughness",
                 "u_emissive", "u_alpha", "u_eye", "u_key_dir", "u_key_color", "u_fill_dir",
@@ -763,6 +856,9 @@ class BootGLView(QOpenGLWidget):
                 self._program_lit, ((0, 3, 0),), LIT_STRIDE)
             self._vao_tex, self._vbo_tex = self._make_layout(
                 self._program_tex, ((0, 3, 0), (1, 2, 12)), TEX_STRIDE)
+            self._vao_tunnel, self._vbo_tunnel = self._make_layout(
+                self._program_tunnel, ((0, 3, 0), (1, 2, 12), (2, 3, 20)),
+                TUNNEL_STRIDE)
             self._vao_screen, self._vbo_screen = self._make_layout(
                 self._program_screen, ((0, 2, 0),), 2)
             self._make_rifle_buffers()
@@ -776,6 +872,14 @@ class BootGLView(QOpenGLWidget):
             self._program_tex.bind()
             self._program_tex.setUniformValue(self._loc_tex["u_tex"], 0)
             self._program_tex.release()
+            self._program_tunnel.bind()
+            self._program_tunnel.setUniformValue(self._loc_tunnel["u_tex"], 0)
+            self._set_float(self._loc_tunnel["u_band"], COCKPIT_TILE)
+            self._program_tunnel.setUniformValue(self._loc_tunnel["u_metal"],
+                                                 QVector3D(*COCKPIT_METAL))
+            self._program_tunnel.setUniformValue(self._loc_tunnel["u_lamps"],
+                                                 QVector3D(*COCKPIT_LAMPS))
+            self._program_tunnel.release()
             self._program_rifle.bind()
             # 灯光与环境：主光暖白、补光偏冷，天顶暗红、地面近黑。都是静态值，
             # 每帧只重算方向（方向挂在镜头上，运镜时要跟着转）
@@ -922,8 +1026,6 @@ class BootGLView(QOpenGLWidget):
             self._texture_gun_shadow.destroy()
         if self._texture_cockpit is not None:
             self._texture_cockpit.destroy()
-        if self._texture_screen is not None:
-            self._texture_screen.destroy()
         for texture in self._texture_chrome.values():
             texture.destroy()
         for texture in self._texture_panels:
@@ -933,10 +1035,9 @@ class BootGLView(QOpenGLWidget):
             self._hazard_image(), QOpenGLTexture.WrapMode.Repeat)
         self._texture_gun_base = self._gun_base_image()
         self._texture_gun_shadow = self._make_texture(self._gun_shadow_image())
-        # 舱壁靠 Repeat 平铺分块，环形屏是一张整图、中心全透明
+        # 舱壁靠 Repeat 平铺分块
         self._texture_cockpit = self._make_texture(
             self._cockpit_image(), QOpenGLTexture.WrapMode.Repeat)
-        self._texture_screen = self._make_texture(self._screen_image())
         self._texture_chrome = self._chrome_images()
         self._texture_panels = [self._make_texture(self._panel_face_image(face))
                                 for face in self._soft._panel_faces]
@@ -1149,7 +1250,7 @@ class BootGLView(QOpenGLWidget):
         try:
             for name in ("_texture_face", "_texture_white", "_texture_hazard",
                          "_texture_gun_base", "_texture_gun_shadow",
-                         "_texture_cockpit", "_texture_screen"):
+                         "_texture_cockpit"):
                 texture = getattr(self, name, None)
                 if texture is not None:
                     # 上下文可能已经销毁过一次，二次 destroy 会抛 libshiboken 异常
@@ -1171,6 +1272,7 @@ class BootGLView(QOpenGLWidget):
                     pass
             self._texture_panels = []
             for obj in (self._vao_lit, self._vbo_lit, self._vao_tex, self._vbo_tex,
+                        self._vao_tunnel, self._vbo_tunnel,
                         self._vao_screen, self._vbo_screen):
                 if obj is not None:
                     try:
@@ -1178,6 +1280,7 @@ class BootGLView(QOpenGLWidget):
                     except RuntimeError:
                         pass
             self._vao_lit = self._vbo_lit = self._vao_tex = self._vbo_tex = None
+            self._vao_tunnel = self._vbo_tunnel = None
             self._vao_screen = self._vbo_screen = None
             for entry in self._rifle_parts:
                 for obj in entry[:3]:
@@ -1188,14 +1291,15 @@ class BootGLView(QOpenGLWidget):
             self._rifle_parts = []
             self._rifle_opaque = []
             self._rifle_glass = []
-            for program in (self._program_lit, self._program_tex, self._program_rifle,
-                            self._program_screen):
+            for program in (self._program_lit, self._program_tex, self._program_tunnel,
+                            self._program_rifle, self._program_screen):
                 if program is not None:
                     try:
                         program.removeAllShaders()
                     except RuntimeError:
                         pass
             self._program_lit = self._program_tex = self._program_screen = None
+            self._program_tunnel = None
             self._program_rifle = None
         finally:
             self._gl_ready = False
@@ -1224,7 +1328,6 @@ class BootGLView(QOpenGLWidget):
         self._build_matrices()
         self._paint_scene()
         self._paint_overlay()
-
     def _update_camera(self, t):
         self._soft._update_camera(t)
         self._cam_yaw = self._soft._cam_yaw
@@ -1242,7 +1345,9 @@ class BootGLView(QOpenGLWidget):
         view.translate(0.0, 0.0, CAM_DIST)
         view.rotate(math.degrees(self._cam_pitch), 1.0, 0.0, 0.0)
         view.rotate(math.degrees(self._cam_yaw), 0.0, 1.0, 0.0)
-        near, far = CAM_DIST * 0.4, CAM_DIST * 4.0
+        # 近裁剪压到 0.1：隧道要「无限延伸」，近端得一直伸到镜头跟前，
+        # 否则收起时近裁剪面会在画面上切出一道竖直的口沿
+        near, far = CAM_DIST * 0.1, CAM_DIST * 4.0
         a = (far + near) / (far - near)
         b = -2.0 * far * near / (far - near)
         projection = QMatrix4x4(
@@ -1255,6 +1360,9 @@ class BootGLView(QOpenGLWidget):
         shift.translate(0.0, 8.0 / height, 0.0)
         self._view = view
         self._mvp = shift * projection * view
+        # 背景隧道用的一组：只有投影，没有 view。顶点本来就量在相机空间里，
+        # 拿这组矩阵画出来的背景不随相机呼吸与拖动晃动
+        self._mvp_fixed = shift * projection
         # 相机落在世界里哪个点：PBR 的镜面项要用视线方向反推
         inverse, _ok = view.inverted()
         self._eye = inverse.map(QVector3D(0.0, 0.0, 0.0))
@@ -1306,7 +1414,6 @@ class BootGLView(QOpenGLWidget):
         self._paint_hazard()
         self._paint_gun_shadow()
         self._paint_gun_base()
-        self._paint_chrome()
         gl.glDepthMask(True)
 
         # 每次 alpha 混合都会削掉一点帧缓冲的 alpha：最后只开 alpha 通道清一次，
@@ -1340,113 +1447,102 @@ class BootGLView(QOpenGLWidget):
         program.release()
 
     def _paint_cockpit(self):
-        """EVA 插入栓内壁与前方环形屏：一段真圆柱面 + 一块带刻度环的屏面。
+        """背景隧道：左墙 / 顶棚 / 右墙三面金属平板。
 
-        筒壁 32×4 个四边形合成一个顶点流，一次 draw 画完；相机一转它就跟着转，
-        侧壁的透视与纵深都是真的。屏面是一整张透明贴图，中心留给主体。
+        顶点直接量在相机空间里，这里改用只含投影的矩阵画——隧道是固定背景，
+        不跟相机呼吸与拖动一起晃。整段动画里左右双壁从屏幕两侧一路收到画面
+        中间，顶棚跟着收一档，像整条通道被挤到中心。地面不画，画面下半部留白。
+        明暗由隧道的金属着色器算：贴图只给板缝与拉丝的底色，灯带一圈圈扫过去，
+        壁面上是一条条掠过的反射高光，掠射角再叠菲涅尔。
         """
         appear = _smooth(_clamp((self._t - 0.12) / 0.7))
         if appear <= 0.004:
             return
         texture = self._texture_cockpit
-        if texture is not None and self._cockpit_verts:
-            program = self._program_tex
-            loc = self._loc_tex
-            program.bind()
-            self._common_uniforms(program, loc)
-            self._set_float(loc["u_fog_amount"], COCKPIT_FOG)
-            program.setUniformValue(loc["u_tint"],
-                                    QColor(255, 238, 218, int(158 * appear)))
-            texture.bind(0)
-            self._draw(program, self._vao_tex, self._vbo_tex, self._cockpit_verts,
-                       TEX_STRIDE, GL_TRIANGLES)
-            texture.release()
-        screen = self._texture_screen
-        if screen is not None and len(self._screen_quad) == 4:
-            self._draw_texture(screen, self._screen_quad,
-                               QColor(255, 255, 255, int(255 * appear)), 0.30)
+        base = self._tunnel_base
+        program = self._program_tunnel
+        if texture is None or not base or program is None:
+            return
+        loc = self._loc_tunnel
+        program.bind()
+        program.setUniformValue(loc["u_mvp"], self._mvp_fixed)
+        program.setUniformValue(loc["u_fog_color"], self._fog_color)
+        program.setUniformValue(loc["u_fog_range"], self._fog_range)
+        self._set_float(loc["u_fog_amount"], COCKPIT_FOG)
+        self._set_float(loc["u_alpha"], appear)
+        self._set_float(loc["u_time"], self._t)
+        program.setUniformValue(loc["u_tint"], QColor(255, 238, 218))
+        # 截面往中心收：横向与竖向各一个比例，纵深不动，透视关系保持，
+        # 看起来是左右双壁从屏幕两侧夹到中间，而不是相机在后退
+        scale_x, scale_y = self._tunnel_scale()
+        floats = []
+        for x, y, z, u, v, nx, ny, nz in base:
+            floats.extend((x * scale_x, y * scale_y, z, u, v, nx, ny, nz))
+        texture.bind(0)
+        self._draw(program, self._vao_tunnel, self._vbo_tunnel, floats,
+                   TUNNEL_STRIDE, GL_TRIANGLES)
+        texture.release()
+        program.release()
+
+    def _tunnel_scale(self):
+        """隧道截面的收回比例，横向、竖向各一个：1 = 贴着屏幕边缘，越小越朝中心收。
+
+        横向收得比竖向狠：左右双壁要一路收到画面中间，顶棚只跟着收一档，
+        整条通道才有「两壁夹过来」的挤压感，而不是缩成一个小方块。
+        按加载时长均分：每一秒往里收的量一样，是匀速的慢性收缩。
+        """
+        p = _clamp(self._t / DURATION)
+        return (1.0 - (1.0 - COCKPIT_SHRINK_X) * p,
+                1.0 - (1.0 - COCKPIT_SHRINK_Y) * p)
 
     @staticmethod
     def _cockpit_image():
-        """舱壁面板贴图：深金属分块、缝里压暗、一道暖色灯带与几颗铆钉。
+        """隧道内壁贴图：拉丝金属分块、缝里压暗、几颗铆钉。
 
-        图是可平铺的：筒壁上 uv 沿角度铺 8 遍、沿纵深铺 3 遍，分块就成了舱壁
-        一圈圈板缝与舱段；灯带横向贯穿，绕筒一圈正好是一道连续的暖光。
+        这里只画「材质」不画光——灯带与反射全交给隧道的着色器算，图里再烤一层
+        静态亮带就会和扫过去的高光打架。图可平铺，uv 一格 COCKPIT_TILE 个世界
+        单位：横向的缝绕隧道一圈，纵向的缝沿纵深走，分块就是通道的板缝。
+        拉丝是成组的细竖线，压得很淡，只在金属反射亮起来的时候才看得出来。
         """
         size = 256
         image = QImage(size, size, QImage.Format.Format_RGBA8888)
-        image.fill(QColor(20, 13, 8))
+        image.fill(QColor(14, 9, 6))
         painter = QPainter(image)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        # 分块：每块亮度略有差别，看上去是一块块拼起来的舱板
+        # 分块：每块亮度略有差别，看上去是一块块拼起来的钢板
         blocks = 4
         step = size // blocks
         for row in range(blocks):
             for col in range(blocks):
                 wave = 0.5 + 0.5 * math.sin((col * 3 + row * 5) * 1.7)
-                base = 22 + int(14 * wave)
+                base = 18 + int(13 * wave)
                 painter.fillRect(col * step, row * step, step, step,
-                                 QColor(base + 10, base, base - 6))
+                                 QColor(base + 8, base, max(0, base - 5)))
 
-        # 缝：先压一道暗线，再在一侧点一条高光，金属才有厚度
+        # 拉丝：每块里一排细竖线，粗细与深浅错开，才不会排成规则的条纹
+        for col in range(0, size, 2):
+            wave = 0.5 + 0.5 * math.sin(col * 0.83 + col * 0.17)
+            alpha = int(6 + 16 * wave)
+            painter.setPen(QPen(QColor(126, 96, 68, alpha), 1.0))
+            painter.drawLine(QPointF(col + 0.5, 0), QPointF(col + 0.5, size))
+
+        # 缝：横向的绕一圈、纵向的沿纵深走，都只压一道暗线
         for index in range(1, blocks):
             offset = index * step
-            painter.setPen(QPen(QColor(7, 5, 3), 3.0))
+            painter.setPen(QPen(QColor(6, 4, 3), 2.2))
             painter.drawLine(QPointF(offset, 0), QPointF(offset, size))
             painter.drawLine(QPointF(0, offset), QPointF(size, offset))
-            painter.setPen(QPen(QColor(74, 48, 28, 130), 1.0))
-            painter.drawLine(QPointF(offset + 2.0, 0), QPointF(offset + 2.0, size))
-            painter.drawLine(QPointF(0, offset + 2.0), QPointF(size, offset + 2.0))
 
-        # 灯带：横着一条，平铺后绕筒一圈是连续的一道光
-        painter.setPen(Qt.PenStyle.NoPen)
-        for offset, alpha, thick in ((0.56, 38, 12.0), (0.585, 84, 5.0), (0.60, 138, 2.0)):
-            painter.setBrush(QColor(238, 164, 102, alpha))
-            painter.drawRect(QRectF(0.0, size * offset, size, thick))
-
-        # 铆钉
-        painter.setBrush(QColor(70, 46, 26, 210))
+        # 铆钉：钉头一点高光，金属在暗处也有“点”可读
         for row in range(blocks):
             for col in range(blocks):
-                painter.drawEllipse(
-                    QPointF(col * step + 10.0, row * step + 10.0), 1.6, 1.6)
-        painter.end()
-        return image
-
-    @staticmethod
-    def _screen_image():
-        """前方环形屏：一圈琥珀刻度 + 内圈细线 + 四角斜切，中心完全透明。"""
-        width, height = 1024, 680
-        image = QImage(width, height, QImage.Format.Format_RGBA8888)
-        image.fill(QColor(0, 0, 0, 0))
-        painter = QPainter(image)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cx, cy = width / 2.0, height / 2.0
-        rx, ry = 330.0, 268.0
-
-        # 外圈刻度：长刻度更深、更长，短刻度只留一道淡线
-        for index in range(96):
-            angle = index * math.tau / 96.0
-            long_tick = index % 8 == 0
-            inner = 0.90 if long_tick else 0.945
-            painter.setPen(QPen(QColor(236, 164, 104, 235 if long_tick else 150),
-                                2.0 if long_tick else 1.2))
-            painter.drawLine(
-                QPointF(cx + math.cos(angle) * rx * inner,
-                        cy + math.sin(angle) * ry * inner),
-                QPointF(cx + math.cos(angle) * rx,
-                        cy + math.sin(angle) * ry))
-
-        painter.setPen(QPen(QColor(198, 112, 58, 70), 1.4))
-        painter.drawEllipse(QPointF(cx, cy), rx * 0.86, ry * 0.86)
-
-        painter.setPen(QPen(QColor(226, 150, 92, 130), 2.0))
-        for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
-            x = cx + sx * (rx + 46.0)
-            y = cy + sy * (ry + 32.0)
-            painter.drawLine(QPointF(x, y), QPointF(x - sx * 40.0, y))
-            painter.drawLine(QPointF(x, y), QPointF(x, y - sy * 28.0))
+                center = QPointF(col * step + 10.0, row * step + 10.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(74, 50, 30, 220))
+                painter.drawEllipse(center, 1.8, 1.8)
+                painter.setBrush(QColor(168, 132, 96, 150))
+                painter.drawEllipse(QPointF(center.x() - 0.5, center.y() - 0.5), 0.7, 0.7)
         painter.end()
         return image
 
@@ -1638,7 +1734,8 @@ class BootGLView(QOpenGLWidget):
         # 只留一颗颗的颗粒感
         size = 1.3
         buckets = ([], [], [])
-        for x, y, z, tone in points:
+        # 每三颗取一颗：整页都是点阵笔触，粒子太密就会看成一块实体
+        for x, y, z, tone in points[::3]:
             point = model.map(QVector3D(x, y, z))
             px, py, pz = point.x(), point.y(), point.z()
             target = buckets[2] if tone > 0.62 else (buckets[1] if tone > 0.34 else buckets[0])
@@ -1819,6 +1916,8 @@ class BootGLView(QOpenGLWidget):
         """只剩四角遮罩：内容全在场景里，这里不再往屏幕上平贴任何东西。"""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # 页眉页脚正对屏幕画：贴在 3D 平面上会随相机歪，读起来别扭
+        self._soft._paint_chrome(painter, QRectF(self.rect()), self._t)
         self._mask_corners(painter, QRectF(self.rect()))
         painter.end()
 
@@ -1898,39 +1997,43 @@ class BootGLView(QOpenGLWidget):
         self._gun_shadow_quad = self._plane_quad(
             QRectF(anchor_x - 212.0, gun_y + 4.0, 424.0, 80.0), GUN_Z + 10.0)
 
-        # 舱壁：一段真圆柱面，相机在筒里看它朝远处收拢。近处几层落在画面外，
-        # 最远那层刚好收进画面边缘，所以看到的是隧道尽头的一圈内壁
-        self._cockpit_verts = self._tube_vertices()
-        # 环形屏比舱壁近、比主体远：整圈刻度落在主体外侧，正好把画面圈起来
-        self._screen_quad = self._plane_quad(
-            QRectF(-540.0, -360.0, 1080.0, 720.0), COCKPIT_SCREEN_Z)
+        # 隧道：左墙 / 顶棚 / 右墙三面平板，整段动画里截面朝中心一路收
+        self._tunnel_base = self._tunnel_vertices()
 
     @staticmethod
-    def _tube_vertices():
-        """插入栓内壁的顶点流：32 段 × 4 层圆柱面，位置与 uv 交错排。
+    def _tunnel_vertices():
+        """隧道的顶点流：三面平板 × 四层纵深，位置 / uv / 法线交错排。
 
-        段数取 32：再少看得出来是折面，再多顶点上传的开销不划算。uv 沿角度铺
-        8 遍、沿纵深铺 3 遍，贴图上的分块就成了舱壁一圈圈的板缝。
+        顶点直接量在相机空间里（x 向右、y 向上、z 是离镜头的距离）：左右墙在
+        ±COCKPIT_HALF_W、顶棚在 COCKPIT_HEIGHT，地面不画。因为是相机空间，
+        隧道口永远正对镜头、不随相机晃动；收缩时只要把 x / y 一起乘一个小于 1
+        的比例，纵深不动，通道就是朝灭点收而不是相机后退。
+        uv 一格 COCKPIT_TILE 个世界单位：横向的缝绕一圈、纵向的缝沿纵深走。
+        法线朝通道内侧（顶棚朝下、左墙朝右、右墙朝左），片元的反射全靠它。
         """
-        segments = 32
-        layers = (COCKPIT_Z_NEAR, 0.0, 500.0, COCKPIT_Z_FAR)
-        radius = COCKPIT_RADIUS
+        half_w, height = COCKPIT_HALF_W, COCKPIT_HEIGHT
+        floor = COCKPIT_FLOOR
+        # 纵深切细一点：近端一直顶到镜头跟前，段太粗的话逐顶点的雾会断成台阶
+        layers = (COCKPIT_Z_NEAR, 0.0, 1400.0, 3400.0, COCKPIT_Z_FAR)
+        # 四面：顶棚横铺、左右墙从地面线竖直铺到顶、地面横铺。
+        # 各面自己的内侧法线，片元的反射全靠它
+        faces = (((-half_w, height), (half_w, height), (0.0, -1.0, 0.0)),
+                 ((-half_w, -floor), (-half_w, height), (1.0, 0.0, 0.0)),
+                 ((half_w, -floor), (half_w, height), (-1.0, 0.0, 0.0)),
+                 ((-half_w, -floor), (half_w, -floor), (0.0, 1.0, 0.0)))
         verts = []
-        for li in range(len(layers) - 1):
-            z0, z1 = layers[li], layers[li + 1]
-            v0 = li / (len(layers) - 1) * 3.0
-            v1 = (li + 1) / (len(layers) - 1) * 3.0
-            for si in range(segments):
-                a0 = si * math.tau / segments
-                a1 = (si + 1) * math.tau / segments
-                u0 = si / segments * 8.0
-                u1 = (si + 1) / segments * 8.0
-                x0, y0 = math.cos(a0) * radius, math.sin(a0) * radius
-                x1, y1 = math.cos(a1) * radius, math.sin(a1) * radius
-                quad = ((x0, y0, z0, u0, v0), (x1, y1, z0, u1, v0),
-                        (x1, y1, z1, u1, v1), (x0, y0, z1, u0, v1))
+        for (ax, ay), (bx, by), normal in faces:
+            u0 = 0.0
+            u1 = math.hypot(bx - ax, by - ay) / COCKPIT_TILE
+            for li in range(len(layers) - 1):
+                z0, z1 = layers[li] + CAM_DIST, layers[li + 1] + CAM_DIST
+                v0 = layers[li] / COCKPIT_TILE
+                v1 = layers[li + 1] / COCKPIT_TILE
+                quad = ((ax, ay, z0, u0, v0), (bx, by, z0, u1, v0),
+                        (bx, by, z1, u1, v1), (ax, ay, z1, u0, v1))
                 for index in (0, 1, 2, 0, 2, 3):
-                    verts.extend(quad[index])
+                    x, y, z, u, v = quad[index]
+                    verts.append((x, y, z, u, v) + normal)
         return verts
 
     def _paint_software(self):

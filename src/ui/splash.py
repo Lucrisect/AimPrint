@@ -905,6 +905,10 @@ class SplashView(QWidget):
     def _paint_scanline(self, painter, rect):
         if self._t < SCAN_START:
             return
+        # 扫光只属于「重组」那一条线：散开的时候枪自己炸开就够了，再打一道光
+        # 会盖住粒子推散的过程，也看不出「从散到聚」的方向
+        if int((self._t - SCAN_START) // SCAN_PERIOD) % 2 == 0:
+            return
         cx = rect.center().x()
         cy = rect.center().y() - GUN_LIFT
         phase = ((self._t - SCAN_START) % SCAN_PERIOD) / SCAN_PERIOD

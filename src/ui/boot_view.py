@@ -1048,14 +1048,7 @@ class BootView(QWidget):
                             Qt.PenCapStyle.FlatCap))
         self._arc(painter, center, radius, sweep_angle, 0.12)
 
-        # 开口处的两个端点短线，表盘才像有起点和终点
-        painter.setPen(QPen(_color(C_RED, 200), 1.4))
-        for angle in (GAUGE_START, GAUGE_START + GAUGE_SPAN):
-            painter.drawLine(
-                QPointF(center.x() + math.cos(angle - math.pi / 2) * (radius - 12),
-                        center.y() + math.sin(angle - math.pi / 2) * (radius - 12)),
-                QPointF(center.x() + math.cos(angle - math.pi / 2) * (radius + 12),
-                        center.y() + math.sin(angle - math.pi / 2) * (radius + 12)))
+        # （原来的开口端点短线已去掉：两截短线在倾斜时看着像一块多余的角标）
 
     def _paint_gauge_text(self, painter, center, value):
         painter.setFont(self._fonts["micro"])
