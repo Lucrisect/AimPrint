@@ -26,7 +26,7 @@ from PySide6.QtWidgets import QWidget
 
 from src.core.i18n import tr
 from src.ui import theme
-from src.ui.splash import BUCKET_COLORS, BUCKET_WIDTHS, HOT, _build_guns
+from src.ui.splash import BUCKET_COLORS, BUCKET_WIDTHS, HOT, build_rifle_points
 from src.ui.widgets import ui_font
 
 STEP = 0.016
@@ -78,9 +78,11 @@ DIST = 2.7
 GUN_SCALE = 146.0
 
 # EVA 仪表配色：深红黑底 + 红橙主色，绿色只留给点阵的前段
-C_DEEP = "#100607"
-C_RED = "#c0392b"
-C_RED_HI = "#e4573f"
+# 自检页与启动页同一套橙调：底色是暖黑，强调色取启动页的主橙，
+# 高光比它亮两档，压在暗底上才有层次
+C_DEEP = "#120a06"
+C_RED = "#c6703a"
+C_RED_HI = "#e09a5e"
 C_ORANGE = "#e6a469"
 C_WARM = "#f2d3ba"
 C_GREEN = "#8fd479"
@@ -133,6 +135,7 @@ class BootView(QWidget):
         self._pitch = 0.0
         self._drag_from = None
         self._dragged = False
+        self._paused = False
 
         self._clock = QElapsedTimer()
         self._last = 0.0
@@ -196,12 +199,15 @@ class BootView(QWidget):
         self._done = False
         self._yaw = 0.0
         self._pitch = 0.0
+        self._paused = False
         self._clock.restart()
         self._last = 0.0
         self._timer.start(int(STEP * 1000))
         self.setFocus()
 
     def _tick(self):
+        if self._paused:
+            return
         now = self._clock.elapsed() / 1000.0
         delta = min(max(now - self._last, 0.0), 0.1)
         self._last = now
@@ -221,6 +227,16 @@ class BootView(QWidget):
     def _skip(self):
         if self._t < SKIP_TO:
             self._t = SKIP_TO
+
+    def _toggle_pause(self):
+        """P 键 / 点圆盘中央的挡位牌：暂停或继续自检。走完之后不再响应。"""
+        if self._done:
+            return
+        self._paused = not self._paused
+        if not self._paused:
+            # 恢复时把时间基准拉回来，否则下一帧会把暂停的那几秒一次补上
+            self._last = self._clock.elapsed() / 1000.0
+        self.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -258,6 +274,10 @@ class BootView(QWidget):
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_P:
+            self._toggle_pause()
+            event.accept()
+            return
         if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self._skip()
             event.accept()
@@ -396,8 +416,7 @@ class BootView(QWidget):
         self._built = True
 
         # 枪的粒子几何直接复用启动页那份：同一把步枪、同一套亮暗与配色
-        rifle, _sniper = _build_guns()
-        self._gun_points = rifle
+        self._gun_points = build_rifle_points()
 
         # 全息底座的漂浮微粒：位置固定，逐帧只做上下摆动，避免每帧重新随机。
         rng = random.Random(20261215)
@@ -420,8 +439,8 @@ class BootView(QWidget):
         rect = QRectF(0, 0, self.width(), self.height())
 
         glow = QRadialGradient(rect.center() - QPointF(0, 16), rect.width() * 0.60)
-        glow.setColorAt(0.0, QColor(158, 42, 30, 92))
-        glow.setColorAt(0.48, QColor(104, 26, 20, 40))
+        glow.setColorAt(0.0, QColor(158, 88, 44, 92))
+        glow.setColorAt(0.48, QColor(104, 56, 28, 40))
         glow.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(glow)
@@ -434,9 +453,9 @@ class BootView(QWidget):
             center = QPointF(rng.uniform(0, rect.width()), rng.uniform(0, rect.height()))
             alpha = rng.randint(12, 30)
             bokeh = QRadialGradient(center, radius)
-            bokeh.setColorAt(0.0, QColor(210, 96, 66, alpha))
-            bokeh.setColorAt(0.62, QColor(160, 52, 38, max(1, alpha // 2)))
-            bokeh.setColorAt(1.0, QColor(160, 52, 38, 0))
+            bokeh.setColorAt(0.0, QColor(216, 140, 88, alpha))
+            bokeh.setColorAt(0.62, QColor(166, 102, 58, max(1, alpha // 2)))
+            bokeh.setColorAt(1.0, QColor(166, 102, 58, 0))
             painter.setBrush(bokeh)
             painter.drawEllipse(center, radius, radius)
         for _ in range(16):
@@ -444,7 +463,7 @@ class BootView(QWidget):
             center = QPointF(rng.uniform(0, rect.width()), rng.uniform(0, rect.height()))
             bokeh = QRadialGradient(center, radius * 3.0)
             bokeh.setColorAt(0.0, QColor(255, 206, 178, 52))
-            bokeh.setColorAt(1.0, QColor(228, 87, 63, 0))
+            bokeh.setColorAt(1.0, QColor(232, 146, 92, 0))
             painter.setBrush(bokeh)
             painter.drawEllipse(center, radius * 3.0, radius * 3.0)
 
@@ -544,9 +563,9 @@ class BootView(QWidget):
         if 0.0 < sweep < 1.0:
             y = rect.top() + rect.height() * _ease_out(sweep)
             band = QLinearGradient(0, y - 42, 0, y + 42)
-            band.setColorAt(0.0, QColor(220, 90, 66, 0))
+            band.setColorAt(0.0, QColor(226, 138, 86, 0))
             band.setColorAt(0.5, QColor(236, 128, 96, 34))
-            band.setColorAt(1.0, QColor(220, 90, 66, 0))
+            band.setColorAt(1.0, QColor(226, 138, 86, 0))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(band)
             painter.drawRect(QRectF(rect.left(), y - 42, rect.width(), 84))
@@ -959,8 +978,8 @@ class BootView(QWidget):
                                       (-8, 52, 34, 26), (54, -44, 26, 24)):
             bokeh = QRadialGradient(QPointF(center.x() + ox, center.y() + oy), spread)
             bokeh.setColorAt(0.0, QColor(230, 116, 84, alpha))
-            bokeh.setColorAt(0.65, QColor(178, 62, 44, alpha // 2))
-            bokeh.setColorAt(1.0, QColor(178, 62, 44, 0))
+            bokeh.setColorAt(0.65, QColor(184, 110, 64, alpha // 2))
+            bokeh.setColorAt(1.0, QColor(184, 110, 64, 0))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(bokeh)
             painter.drawEllipse(QPointF(center.x() + ox, center.y() + oy), spread, spread)
@@ -1029,14 +1048,7 @@ class BootView(QWidget):
                             Qt.PenCapStyle.FlatCap))
         self._arc(painter, center, radius, sweep_angle, 0.12)
 
-        # 开口处的两个端点短线，表盘才像有起点和终点
-        painter.setPen(QPen(_color(C_RED, 200), 1.4))
-        for angle in (GAUGE_START, GAUGE_START + GAUGE_SPAN):
-            painter.drawLine(
-                QPointF(center.x() + math.cos(angle - math.pi / 2) * (radius - 12),
-                        center.y() + math.sin(angle - math.pi / 2) * (radius - 12)),
-                QPointF(center.x() + math.cos(angle - math.pi / 2) * (radius + 12),
-                        center.y() + math.sin(angle - math.pi / 2) * (radius + 12)))
+        # （原来的开口端点短线已去掉：两截短线在倾斜时看着像一块多余的角标）
 
     def _paint_gauge_text(self, painter, center, value):
         painter.setFont(self._fonts["micro"])
@@ -1217,8 +1229,8 @@ class BootView(QWidget):
         if bloom > 0.001:
             glow = QRadialGradient(center, 150.0 + 420.0 * p)
             glow.setColorAt(0.0, QColor(255, 214, 190, int(96 * bloom)))
-            glow.setColorAt(0.42, QColor(226, 96, 66, int(44 * bloom)))
-            glow.setColorAt(1.0, QColor(226, 96, 66, 0))
+            glow.setColorAt(0.42, QColor(232, 146, 92, int(44 * bloom)))
+            glow.setColorAt(1.0, QColor(232, 146, 92, 0))
             painter.save()
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(glow)
