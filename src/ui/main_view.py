@@ -1,7 +1,8 @@
 """
 main_view
-主界面：左侧导航 + 内容区。首屏是标定入口（起点灵敏度、当前基准、最近结果），
-第二页是靶场入口（进入独立运行的全屏 3D 射击场），第三页是训练记录
+主界面：左侧导航 + 内容区。首屏是首页（左侧预留，右侧公告板，读本地公告缓存），
+第二页是标定入口（起点灵敏度、当前基准、最近结果），第三页是靶场入口
+（进入独立运行的全屏 3D 射击场），第四页是训练记录
 （标定 / 靶场 / 点小球三类，读 ~/.aimprint/data/records.json），换算页暂为占位；
 进场时从镜头推近处落位。
 
@@ -10,15 +11,18 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 
 import math
 
+import config
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QElapsedTimer,
                             QLocale, QPointF, QRectF, Qt, QTimer,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
-                           QPainter, QPainterPath, QPen, QRadialGradient)
+                           QPainter, QPainterPath, QPen, QRadialGradient,
+                           QTextBlockFormat, QTextCharFormat, QTextCursor,
+                           QTextDocument)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
-from src.core import calib_store, record_store, settings
-from src.core.i18n import tr
+from src.core import announcement, calib_store, record_store, settings
+from src.core.i18n import get_language, tr
 from src.ui import theme
 from src.ui.widgets import LinkButton, RowButton, SegmentedControl, ui_font
 
@@ -30,12 +34,12 @@ APPEAR_DUR = 0.68
 APPEAR_SCALE = 0.065
 APPEAR_RAIL = 14.0
 APPEAR_LIFT = 12.0
-NAV_COUNT = 4
+NAV_COUNT = 5
 NAV_TOP = 92
 NAV_GAP = 58
 SWITCH_SHIFT = 30
 SWITCH_MS = 200
-NAV_KEYS = ("home.nav_calibration", "home.nav_range",
+NAV_KEYS = ("home.nav_home", "home.nav_calibration", "home.nav_range",
             "home.nav_records", "home.nav_convert")
 
 # 首屏纵向节奏（px，窗口内容区坐标）
@@ -73,6 +77,10 @@ RECORDS_BOTTOM_PAD = 34
 PANEL_TOP = 146
 PANEL_H = 316
 RECENT_Y = 540
+# 首页公告板：右侧整列，内部可滚动
+BOARD_PAD = 24
+BOARD_HEAD_H = 60
+UNREAD_DOT = "#e0604a"
 ERROR_COLOR = "#d0654a"
 
 _INPUT_QSS = f"""
@@ -209,6 +217,12 @@ class MainView(QWidget):
         self._notice_key = None
         self._baseline = calib_store.load_result()
         self._baseline_token = _result_token(self._baseline)
+        self._announcement = announcement.load()
+        self._announce_unread = announcement.has_unread(self._announcement)
+        self._announcement_scroll = 0.0
+        self._board_doc = None
+        self._board_key = None
+        self._board_doc_height = 0.0
         self._clock = QElapsedTimer()
         self._last = 0.0
         self._timer = QTimer(self)
@@ -295,6 +309,8 @@ class MainView(QWidget):
         self._click_btn.setText(tr("range.mode_click"))
         self._records_seg.setOptions(self._records_options())
         self._layout_home()
+        self._invalidate_board()
+        self._announcement_scroll = 0.0
         self.update()
 
     def _home_metrics(self):
@@ -464,13 +480,13 @@ class MainView(QWidget):
     # ---------- 首屏显隐与动画 ----------
 
     def _page_widgets(self):
-        widgets = [(0, self._home)]
+        widgets = [(1, self._home)]
         page = getattr(self, "_range_page", None)
         if page is not None:
-            widgets.append((1, page))
+            widgets.append((2, page))
         records = getattr(self, "_records_page", None)
         if records is not None:
-            widgets.append((2, records))
+            widgets.append((3, records))
         return widgets
 
     def _set_page_motion(self, widget, dx, dy, alpha):
@@ -672,6 +688,15 @@ class MainView(QWidget):
             painter.drawText(QRectF(rect.left(), cy + 6, RAIL_W, 14),
                              Qt.AlignmentFlag.AlignCenter, tr(NAV_KEYS[index]))
 
+            if index == 0 and self._announce_unread:
+                # 有新公告：首页图标右上角红点，查看后消失
+                dot = QPointF(center_x + 11, cy - 16)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(theme.BG))
+                painter.drawEllipse(dot, 5.2, 5.2)
+                painter.setBrush(QColor(UNREAD_DOT))
+                painter.drawEllipse(dot, 3.2, 3.2)
+
     def _settings_rect(self):
         """左栏底部的设置按钮命中区。"""
         return QRectF(10, self.height() - 74, RAIL_W - 20, 56)
@@ -730,15 +755,26 @@ class MainView(QWidget):
     def _paint_icon(self, painter, index, center, color):
         x, y = center.x(), center.y()
         if index == 0:
+            path = QPainterPath()
+            path.moveTo(x - 8.5, y - 1.0)
+            path.lineTo(x, y - 8.5)
+            path.lineTo(x + 8.5, y - 1.0)
+            path.moveTo(x - 5.8, y - 1.5)
+            path.lineTo(x - 5.8, y + 7.5)
+            path.lineTo(x + 5.8, y + 7.5)
+            path.lineTo(x + 5.8, y - 1.5)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        elif index == 1:
             painter.drawEllipse(center, 8, 8)
             painter.drawEllipse(center, 2.4, 2.4)
-        elif index == 1:
+        elif index == 2:
             painter.drawLine(QPointF(x - 9, y), QPointF(x - 3, y))
             painter.drawLine(QPointF(x + 3, y), QPointF(x + 9, y))
             painter.drawLine(QPointF(x, y - 9), QPointF(x, y - 3))
             painter.drawLine(QPointF(x, y + 3), QPointF(x, y + 9))
             painter.drawEllipse(center, 1.6, 1.6)
-        elif index == 2:
+        elif index == 3:
             for offset, width in ((-6, 14), (0, 18), (6, 10)):
                 painter.drawLine(QPointF(x - 9, y + offset), QPointF(x - 9 + width, y + offset))
         else:
@@ -799,16 +835,183 @@ class MainView(QWidget):
         painter.setOpacity(painter.opacity() * alpha)
         painter.translate(dx, 0.0)
         if page == 0:
-            self._paint_home(painter, area)
+            self._paint_home_page(painter, area)
         elif page == 1:
-            self._paint_range(painter, area)
+            self._paint_calibration_page(painter, area)
         elif page == 2:
+            self._paint_range(painter, area)
+        elif page == 3:
             self._paint_records(painter, area)
         else:
             self._paint_pending(painter, area, page)
         painter.restore()
 
-    def _paint_home(self, painter, area):
+    # ---------- 首页：公告板 ----------
+
+    def apply_announcement(self, data):
+        """启动拉取完成后由主线程调用：刷新公告板与未读红点。"""
+        self._announcement = data if isinstance(data, dict) else announcement.load()
+        self._announce_unread = announcement.has_unread(self._announcement)
+        self._announcement_scroll = 0.0
+        self._invalidate_board()
+        self.update()
+
+    def _invalidate_board(self):
+        self._board_doc = None
+        self._board_key = None
+        self._board_doc_height = 0.0
+
+    def _mark_announcement_viewed(self):
+        """用户看到当前公告（点击公告板或首页导航 / 离开首页）后清掉红点。"""
+        if not self._announce_unread:
+            return
+        self._announcement = announcement.mark_viewed()
+        self._announce_unread = False
+        self._invalidate_board()
+        self.update()
+
+    def _board_rects(self):
+        """公告板外框与正文区（右侧整列，左侧留给后续首页内容）。"""
+        x0 = RAIL_W + PAGE_PAD
+        right = self.width() - PAGE_PAD
+        bx = x0 + LEFT_COL_W + COL_GAP
+        board = QRectF(bx, PANEL_TOP, max(260.0, right - bx),
+                       max(180.0, self.height() - PAGE_PAD - PANEL_TOP))
+        content = QRectF(board.left() + BOARD_PAD, board.top() + BOARD_HEAD_H + 18,
+                         max(120.0, board.width() - BOARD_PAD * 2),
+                         max(60.0, board.height() - BOARD_HEAD_H - 38))
+        return board, content
+
+    def _board_document(self, width):
+        """按当前语言与程序版本生成公告板正文文档；无内容返回 None。"""
+        lang = get_language()
+        key = (id(self._announcement), lang, int(width))
+        if self._board_doc is not None and self._board_key == key:
+            return self._board_doc
+        doc = self._build_board_doc(width, lang)
+        self._board_doc = doc
+        self._board_key = key
+        self._board_doc_height = doc.size().height() if doc is not None else 0.0
+        return doc
+
+    def _build_board_doc(self, width, lang):
+        data = self._announcement or {}
+        current = announcement.current_text(data, lang, config.APP_VERSION)
+        history = announcement.history_texts(data, lang, config.APP_VERSION)
+        if not current and not history:
+            return None
+
+        doc = QTextDocument()
+        doc.setDocumentMargin(0)
+        cursor = QTextCursor(doc)
+        started = [False]
+
+        def add(text, font, color, top=0.0, bottom=0.0):
+            lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for index, line in enumerate(lines):
+                block = QTextBlockFormat()
+                block.setTopMargin(top if index == 0 else 0.0)
+                block.setBottomMargin(bottom if index == len(lines) - 1 else 0.0)
+                block.setLineHeight(
+                    155, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+                char = QTextCharFormat()
+                char.setFont(font)
+                char.setForeground(QColor(color))
+                if not started[0]:
+                    cursor.setBlockFormat(block)
+                    cursor.insertText(line, char)
+                    started[0] = True
+                else:
+                    cursor.insertBlock(block, char)
+                    cursor.insertText(line, char)
+
+        if current:
+            add(current, ui_font(13), theme.TEXT)
+        if history:
+            add(tr("home.announcement_history"),
+                ui_font(11, QFont.Weight.DemiBold, 1.0), theme.ACCENT_HI,
+                top=22 if current else 0, bottom=8)
+            for version, text in history:
+                add(version, _mono_font(11), theme.TEXT_FAINT, top=6, bottom=2)
+                add(text, ui_font(12), theme.TEXT_DIM, bottom=6)
+        doc.setTextWidth(width)
+        return doc
+
+    def _paint_home_page(self, painter, area):
+        """首页：左侧预留，右侧公告板显示当前公告与往期。"""
+        x0 = RAIL_W + PAGE_PAD
+        painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, TITLE_Y), tr("home.nav_home"))
+
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(x0, DESC_Y), tr("home.page_subtitle"))
+
+        board, content = self._board_rects()
+        self._paint_announcement_board(painter, board, content)
+
+    def _paint_announcement_board(self, painter, board, content):
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.setBrush(QColor(255, 255, 255, 4))
+        painter.drawRoundedRect(board.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+
+        left = board.left() + BOARD_PAD
+        right = board.right() - BOARD_PAD
+        top = board.top()
+
+        title_font = ui_font(12, QFont.Weight.DemiBold, 1.0)
+        painter.setFont(title_font)
+        painter.setPen(QColor(theme.ACCENT_HI))
+        title = tr("home.announcement_title")
+        painter.drawText(QPointF(left, top + 42), title)
+        if self._announce_unread:
+            dot_x = left + QFontMetrics(title_font).horizontalAdvance(title) + 10
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(UNREAD_DOT))
+            painter.drawEllipse(QPointF(dot_x, top + 37), 3.2, 3.2)
+
+        current = (self._announcement or {}).get("current")
+        if isinstance(current, dict):
+            painter.setFont(_mono_font(11))
+            painter.setPen(QColor(theme.TEXT_FAINT))
+            painter.drawText(QRectF(left, top + 24, right - left, 20),
+                             Qt.AlignmentFlag.AlignRight
+                             | Qt.AlignmentFlag.AlignVCenter,
+                             str(current.get("version") or ""))
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(left, top + BOARD_HEAD_H), QPointF(right, top + BOARD_HEAD_H))
+
+        doc = self._board_document(content.width())
+        if doc is None:
+            painter.setFont(ui_font(12))
+            painter.setPen(QColor(theme.TEXT_FAINT))
+            painter.drawText(content, Qt.AlignmentFlag.AlignCenter,
+                             tr("home.announcement_empty"))
+            return
+
+        max_scroll = max(0.0, self._board_doc_height - content.height())
+        self._announcement_scroll = max(0.0, min(self._announcement_scroll, max_scroll))
+        painter.save()
+        painter.setClipRect(content)
+        painter.translate(content.left(), content.top() - self._announcement_scroll)
+        doc.drawContents(painter)
+        painter.restore()
+
+        if max_scroll > 0.5:
+            visible = content.height()
+            thumb_h = max(28.0, visible * visible / max(1.0, self._board_doc_height))
+            travel = visible - thumb_h
+            thumb_top = content.top() + travel * self._announcement_scroll / max_scroll
+            x = board.right() - 14
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 10))
+            painter.drawRoundedRect(QRectF(x, content.top(), 4, visible), 2, 2)
+            painter.setBrush(QColor(theme.EDGE_HI))
+            painter.drawRoundedRect(QRectF(x, thumb_top, 4, thumb_h), 2, 2)
+
+    def _paint_calibration_page(self, painter, area):
         """标定入口页：左列起点输入（控件由容器承载），右列当前基准与底部最近结果。"""
         m = self._home_metrics()
         x0, right = m["x0"], m["right"]
@@ -1184,10 +1387,8 @@ class MainView(QWidget):
 
     def _paint_pending(self, painter, area, page):
         """换算导航页的占位内容，接入对应功能后替换。"""
-        keys = {
-            3: ("home.convert_pending_title", "home.convert_pending_desc"),
-        }
-        title_key, desc_key = keys.get(page, keys[3])
+        title_key, desc_key = ("home.convert_pending_title",
+                               "home.convert_pending_desc")
         center = area.center()
 
         painter.setFont(ui_font(15))
@@ -1212,9 +1413,11 @@ class MainView(QWidget):
         if index == self._active or index < 0 or index >= NAV_COUNT:
             return
         self._switch_prev = self._active
+        if self._switch_prev == 0:
+            self._mark_announcement_viewed()
         self._active = index
         self._notice_key = None
-        if index == 2:
+        if index == 3:
             self._records = record_store.load_records()
             self._clamp_records_scroll()
         if self._switch_anim is not None:
@@ -1261,8 +1464,20 @@ class MainView(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseWheelEvent(self, event):
-        """记录页：滚轮上下翻看更早的记录，其余页面交回默认处理。"""
-        if self._active == 2 and self._switch_value is None:
+        """首页公告板与记录页：滚轮上下翻看内容，其余页面交回默认处理。"""
+        if self._active == 0 and self._switch_value is None:
+            _board, content = self._board_rects()
+            self._board_document(content.width())
+            limit = max(0.0, self._board_doc_height - content.height())
+            delta = event.angleDelta().y()
+            if limit > 0.0 and delta:
+                step = delta / 120.0 * 56.0
+                self._announcement_scroll = max(0.0, min(self._announcement_scroll - step,
+                                                         limit))
+                self.update()
+                event.accept()
+                return
+        if self._active == 3 and self._switch_value is None:
             limit = self._records_max_scroll()
             delta = event.angleDelta().y()
             if limit > 0.0 and delta:
@@ -1288,8 +1503,16 @@ class MainView(QWidget):
                 self.settings_requested.emit()
                 event.accept()
                 return
+            if self._active == 0 and self._switch_value is None:
+                board, _content = self._board_rects()
+                if board.contains(pos):
+                    self._mark_announcement_viewed()
+                    event.accept()
+                    return
             nav = self._nav_at(pos)
             if nav >= 0:
+                if nav == 0:
+                    self._mark_announcement_viewed()
                 self._switch_to(nav)
                 event.accept()
                 return
