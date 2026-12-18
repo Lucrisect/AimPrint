@@ -48,3 +48,13 @@
 
 - 标定按游戏分分类：新增 src/calib/games.py（CS2 / VALORANT / APEX / OVERWATCH 2，各自的 yaw、默认起点与取值范围），主界面分类条改成四个胶囊，切换即换默认灵敏度与 counts/360 口径；现有标定保留为分类下的项目「一次定位 · 灵敏度标定」，卡片右侧实时显示该口径的 counts/360
 - 分类口径打通到标定进程：settings 存 game（load_calibration_game / save_calibration_start(…, game)），launch 传给 CalibApp → CalibrationSession(yaw=…) → 视角换算与 HUD 的 counts 全用该游戏的 yaw；summarize 也按 yaw 出建议值
+
+- 分类条改成单个下拉（widgets.DropdownSelect）：正面只显示当前类目，点开用 QMenu 把 CS2 / VALORANT / APEX 竖着列出来（当前项打勾），悬停滚轮即可上下切换；原来的横向胶囊与命中区一并删掉。切换分类时写配置失败不再影响本次操作（捕获 OSError 后只记录）
+
+- 分类新增三角洲行动（滑杆 1–100，默认 50，0.00063°/计数）、PUBG 与暗区突围（滑杆 1–100，默认 50，0.00057°/计数）：三个 0~100 滑杆游戏的系数按「中位 50 ≈ 36~40cm/360（800 DPI）」折算，与 CS/Apex/Valorant 落在同一量级；改系数只动 src/calib/games.py 一处
+
+- 分类补上 PC 主流 FPS：彩虹六号（1–100 默认 50）、使命召唤（1–20 默认 6.5）、战地风云（1–100 默认 28）、逃离塔科夫（0.1–1.0 默认 0.5）。四个系数同样按「默认值 ≈ 30~50cm/360（800 DPI）」折算，与已有六个分类同一量级；分类下拉现在共 10 项
+
+- 分类列表改按英文名字母序（A→Z）：APEX / 暗区突围 Arena Breakout / 战地风云 Battlefield / 使命召唤 Call of Duty / CS2 / 三角洲行动 Delta Force / 逃离塔科夫 Escape from Tarkov / PUBG / 彩虹六号 Rainbow Six / VALORANT；DEFAULT_GAME 固定为 cs2（不再依赖列表首位），未知或已废弃的 key 一律回落到 CS2
+
+- 各分类的默认起点/区间改按各游戏自己的设定：CS2 默认 2.50（原 1.73）、VALORANT 默认 0.50（原 0.54）、APEX 区间下限 1.00（Apex 滑杆最低就是 1.0）；启动时若上次存的起点不在当前分类区间内（例如 PUBG 的 50 拿到 CS2 上），自动退回该游戏的出厂默认值，不再把非法起点带进去

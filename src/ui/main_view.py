@@ -20,7 +20,7 @@ from src.calib import games
 from src.core import calib_store, settings
 from src.core.i18n import tr
 from src.ui import theme
-from src.ui.widgets import LinkButton, RowButton, ui_font
+from src.ui.widgets import DropdownSelect, LinkButton, RowButton, ui_font
 
 RAIL_W = 76
 STEP = 0.016
@@ -48,10 +48,6 @@ DESC_Y = 190
 # 分类 → 项目：分类条、项目卡。标定入口的第一层是「分类 01 · 一次定位」，
 # 现有的灵敏度标定就是这一层里的第一个项目
 CATEGORY_Y = 228
-# 分类胶囊：一个游戏一格，宽度按品牌名的字数量好，命中区与绘制共用同一组数
-CATEGORY_CHIP_H = 24
-CATEGORY_CHIP_GAP = 8
-CATEGORY_CHIP_W = {"cs2": 56.0, "valorant": 92.0, "apex": 62.0, "overwatch": 108.0}
 CARD_TOP = 240
 ITEM_Y = 266
 LABEL_Y = 296
@@ -169,6 +165,15 @@ class MainView(QWidget):
         self._dpi_open = dpi is not None
         # 分类：按游戏口径分（CS2 / VALORANT / APEX / OVERWATCH 2），默认沿用上次选的
         self._game = games.by_key(settings.load_calibration_game())
+        # 上次存的起点可能是别的分类留下的（比如 PUBG 的 50 拿到 CS2 上），
+        # 不在当前分类的滑杆区间里就退回该游戏的出厂默认值
+        if sens is None or not (self._game.low <= sens <= self._game.high):
+            sens = self._game.default
+        self._game_select = DropdownSelect(
+            self._home, self._game_items(),
+            index=[game.key for game in games.GAMES].index(self._game.key),
+            width=190, height=28)
+        self._game_select.changed.connect(self._set_game)
 
         self._sens_edit = self._make_edit("2.00")
         self._sens_edit.setText(_format_sens(sens))
@@ -251,6 +256,7 @@ class MainView(QWidget):
             widget.setGeometry(int(x - ox), int(y - oy), int(width), int(height))
 
         place(self._sens_edit, m["x0"], SENS_TOP, SENS_W, INPUT_H)
+        place(self._game_select, m["x0"] + 44, CATEGORY_Y - 21, 190, 28)
         self._dpi_link.move(int(m["x0"] - ox), int(DPI_TOGGLE_Y - oy))
         place(self._dpi_edit, m["x0"], DPI_TOP, DPI_W, INPUT_H)
         place(self._start_btn, m["x0"], m["btn_y"], BTN_W, INPUT_H)
@@ -277,20 +283,13 @@ class MainView(QWidget):
 
     # ---------- 分类（游戏口径） ----------
 
-    def _category_rects(self):
-        """分类胶囊的命中区，与 _paint_home 里画的是同一组矩形。"""
-        x0 = self._home_metrics()["x0"]
-        rects = []
-        x = x0 + 44.0
-        for game in games.GAMES:
-            width = CATEGORY_CHIP_W.get(game.key, 72.0)
-            rects.append((game, QRectF(x, CATEGORY_Y - 17.0, width, CATEGORY_CHIP_H)))
-            x += width + CATEGORY_CHIP_GAP
-        return rects
+    def _game_items(self):
+        return [(game.key, game.name) for game in games.GAMES]
 
     def _set_game(self, key):
         """切分类：起点灵敏度换成该游戏的默认值，提示行清空。"""
         game = games.by_key(key)
+        self._game_select.set_key(game.key)
         if game.key == self._game.key:
             return
         self._game = game
@@ -304,7 +303,11 @@ class MainView(QWidget):
                 dpi = float(text)
             except ValueError:
                 dpi = None
-        settings.save_calibration_start(game.default, dpi, game.key)
+        try:
+            settings.save_calibration_start(game.default, dpi, game.key)
+        except OSError as error:
+            # 配置写不进去不影响本次切换，只是下次启动不记得这个分类
+            print(f"[main] 保存标定分类失败：{error}")
         self.update()
 
     @staticmethod
@@ -787,25 +790,10 @@ class MainView(QWidget):
                          Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
                          | Qt.AlignmentFlag.AlignTop, tr("home.subtitle"))
 
-        # 分类条：一行游戏胶囊，选中的那个用强调色描边
+        # 分类条：一行「分类」标签 + 一个下拉，全部类目竖着列在下拉里
         painter.setFont(ui_font(10, QFont.Weight.DemiBold, 1.6))
         painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QPointF(x0, CATEGORY_Y + 4), tr("home.category"))
-        for game, chip in self._category_rects():
-            active = game.key == self._game.key
-            if active:
-                painter.setPen(QPen(QColor(theme.ACCENT_HI), 1.2))
-                painter.setBrush(QColor(theme.ACCENT_HI).lighter(120))
-                fill = QColor(theme.ACCENT_HI)
-                fill.setAlpha(26)
-                painter.setBrush(fill)
-            else:
-                painter.setPen(QPen(QColor(theme.EDGE), 1))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(chip.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
-            painter.setFont(ui_font(10, QFont.Weight.DemiBold, 0.8))
-            painter.setPen(QColor(theme.ACCENT_HI if active else theme.TEXT_DIM))
-            painter.drawText(chip, Qt.AlignmentFlag.AlignCenter, game.name)
+        painter.drawText(QPointF(x0, CATEGORY_Y - 3), tr("home.category"))
 
         # 项目卡：整张卡是一个项目，选中态用左侧一道强调条表示
         card = QRectF(x0 - 16, CARD_TOP, LEFT_COL_W + 16, m["card_h"])
@@ -1064,11 +1052,4 @@ class MainView(QWidget):
                 self._switch_to(nav)
                 event.accept()
                 return
-            if self._active == 0:
-                # 分类胶囊：点哪个游戏就切到哪个口径
-                for game, chip in self._category_rects():
-                    if chip.contains(pos):
-                        self._set_game(game.key)
-                        event.accept()
-                        return
         super().mousePressEvent(event)
