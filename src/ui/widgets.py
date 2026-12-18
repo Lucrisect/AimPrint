@@ -450,13 +450,13 @@ class DropdownSelect(QWidget):
 
     changed = Signal(str)
 
-    def __init__(self, parent=None, items=(), index=0, width=200, height=28,
-                 size=12):
+    def __init__(self, parent=None, items=(), index=0, width=200, height=32,
+                 size=13):
         super().__init__(parent)
         self._items = list(items)
         self._index = 0 if not self._items else max(0, min(index, len(self._items) - 1))
         self._hover = False
-        self._font = ui_font(size, QFont.Weight.DemiBold, 0.6)
+        self._font = ui_font(size, QFont.Weight.Medium, 0.3)
         self.setFixedSize(width, height)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -512,23 +512,23 @@ class DropdownSelect(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         painter.setPen(QPen(QColor(theme.EDGE_HI if not self._hover else theme.TEXT_DIM), 1))
-        painter.setBrush(QColor(255, 255, 255, 8 if self._hover else 6))
-        painter.drawRoundedRect(rect, 8, 8)
+        painter.setBrush(QColor(255, 255, 255, 10 if self._hover else 5))
+        painter.drawRoundedRect(rect, 10, 10)
 
         painter.setFont(self._font)
         painter.setPen(QColor(theme.TEXT))
-        text_rect = rect.adjusted(12, 0, -24, 0)
+        text_rect = rect.adjusted(14, 0, -28, 0)
         label = self._items[self._index][1] if self._items else ""
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft
                          | Qt.AlignmentFlag.AlignVCenter, label)
 
         # 右侧的指示箭头：两条短线拼一个 v，和整体的线描风格一致
-        cx = rect.right() - 13.0
+        cx = rect.right() - 16.0
         cy = rect.center().y()
         painter.setPen(QPen(QColor(theme.TEXT_DIM), 1.4, Qt.PenStyle.SolidLine,
                             Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(cx - 3.5, cy - 1.6), QPointF(cx, cy + 1.8))
-        painter.drawLine(QPointF(cx + 3.5, cy - 1.6), QPointF(cx, cy + 1.8))
+        painter.drawLine(QPointF(cx - 3.5, cy - 1.8), QPointF(cx, cy + 1.8))
+        painter.drawLine(QPointF(cx + 3.5, cy - 1.8), QPointF(cx, cy + 1.8))
         painter.end()
 
     def enterEvent(self, event):

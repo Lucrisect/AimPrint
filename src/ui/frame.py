@@ -16,6 +16,8 @@ from src.ui import theme
 SHIFT = 30
 DURATION = 200
 PUSH_DURATION = 800
+# 顶部标题条高度：只有这条带子可以按住拖动窗口（与各页标题 / 分隔线对齐）
+DRAG_BAND_H = 96
 
 
 class CloseButton(QWidget):
@@ -398,11 +400,21 @@ class ShellWindow(QWidget):
         painter.setPen(QPen(QColor(theme.EDGE), 1))
         painter.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), theme.RADIUS, theme.RADIUS)
 
+    def _drag_band_contains(self, pos):
+        """按下位置是否在顶部标题条内：只有标题条空白处能拖窗口，内容区不拖。"""
+        body = self.body_rect()
+        return (body.left() <= pos.x() <= body.right()
+                and body.top() <= pos.y() <= body.top() + DRAG_BAND_H)
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        # 子控件没接住的按下会冒泡到这里；只有落在标题条内才起拖，
+        # 其余位置 ignore，避免整块界面都能把窗口拖走
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self._drag_band_contains(event.position())):
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
         else:
+            self._drag_offset = None
             event.ignore()
 
     def mouseMoveEvent(self, event):
