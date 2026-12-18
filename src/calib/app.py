@@ -18,8 +18,7 @@ from src.calib.games import by_key
 from src.calib.hud import CalibHud
 from src.calib.render import CalibRenderer
 from src.calib.scene import CalibScene
-from src.calib.session import (BALL_ANGLE_RADIUS, DEFAULT_PRESET, PRESETS,
-                               CalibrationSession)
+from src.calib.session import (DEFAULT_PRESET, PRESETS, CalibrationSession)
 from src.core import calib_store
 from src.range.scene import CAMERA_POS, ViewModel
 
@@ -102,7 +101,8 @@ class CalibApp(ShowBase):
         """准备首页：鼠标保持可见，先摆好第一轮的两个球作为背景。"""
         self._apply_camera()
         plan = self.session.plan_for(0)
-        self.scene.place_round(plan.direction, plan.angle)
+        self.scene.place_round(plan.direction, plan.angle, plan.distance,
+                          plan.height)
         self.hud.show_setup(self.preset)
 
     def _start_session(self):
@@ -113,7 +113,8 @@ class CalibApp(ShowBase):
         self._pitch = 0.0
         self._apply_camera()
         plan = self.session.start(now, 0.0, 0.0)
-        self.scene.place_round(plan.direction, plan.angle)
+        self.scene.place_round(plan.direction, plan.angle, plan.distance,
+                          plan.height)
         self.hud.start_round(plan, 0, self.session.total_rounds,
                              self.session.sens)
         if self._lock_enabled:
@@ -316,7 +317,8 @@ class CalibApp(ShowBase):
             self._pitch = 0.0
             self._apply_camera()
             plan = self.session.plan
-            self.scene.place_round(plan.direction, plan.angle)
+            self.scene.place_round(plan.direction, plan.angle, plan.distance,
+                          plan.height)
             self.hud.start_round(plan, self.session.round_index,
                                  self.session.total_rounds, self.session.sens)
         elif event == "round_end":
@@ -336,7 +338,7 @@ class CalibApp(ShowBase):
             self.hud.set_hover(self.hud.hit_button(mx, mz))
 
         live = self.session.live_error(self._heading, self._pitch)
-        hot = bool(live is not None and live[2] <= BALL_ANGLE_RADIUS)
+        hot = bool(live is not None and live[2] <= self.session.ball_angle_radius)
         self.scene.set_hot(hot)
         self.hud.set_crosshair_hot(hot)
 

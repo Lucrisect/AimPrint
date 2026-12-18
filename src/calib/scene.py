@@ -13,7 +13,7 @@ import math
 from panda3d.core import (CardMaker, ColorBlendAttrib, PNMImage, SamplerState,
                           Texture, TransparencyAttrib, Vec3)
 
-from src.calib.session import BALL_ANGLE_RADIUS
+from src.calib.session import BALL_ANGLE_RADIUS, BALL_DIST
 from src.range import mesh, models
 from src.range.scene import CAMERA_POS
 
@@ -24,8 +24,8 @@ ROOM_BACK_Y = 13.0
 ROOM_Z = 9.0
 GRID_SPAN = 4.0
 
-# 目标小球：放在 5 米外、与视线同高；角半径由 session 的命中判定共用
-BALL_DIST = 5.0
+# 目标小球：默认放在 BALL_DIST 米外、与视线同高（距离由每轮计划给出）；
+# 角半径由 session 的命中判定共用
 BALL_Z = float(CAMERA_POS[2])
 BALL_WORLD_RADIUS = BALL_DIST * math.tan(math.radians(BALL_ANGLE_RADIUS))
 BALL_HALO_SCALE = 4.2
@@ -206,12 +206,17 @@ class CalibScene:
         self.start_ball = self._make_ball("start-ball", BALL_START_TINT)
         self.target_ball = self._make_ball("target-ball", BALL_TARGET_TINT)
 
-    def place_round(self, direction, angle_deg):
-        """摆好本轮两个球：起始球在视线正前方，目标球按方向偏转 angle_deg。"""
+    def place_round(self, direction, angle_deg, distance=BALL_DIST, height=0.0):
+        """摆好本轮两个球：起始球在正前方，目标球落在正面那面墙上。
+
+        水平方向按 angle_deg 偏转、竖直方向按 height（米）抬高或压低、纵深按
+        distance 米——三个量一起决定球在正面上落在哪一格。球的半径按世界尺寸算
+        （不随距离放大），所以远的球在屏幕上明显更小。
+        """
         angle = math.radians(angle_deg)
-        self.start_pos = Vec3(0.0, BALL_DIST, BALL_Z)
-        self.target_pos = Vec3(direction * BALL_DIST * math.sin(angle),
-                               BALL_DIST * math.cos(angle), BALL_Z)
+        self.start_pos = Vec3(0.0, distance, BALL_Z)
+        self.target_pos = Vec3(direction * distance * math.sin(angle),
+                               distance * math.cos(angle), BALL_Z + height)
         self._hot = False
         self._pulse_at = -1.0
         self._apply_ball_pose(0.0)

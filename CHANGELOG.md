@@ -58,3 +58,7 @@
 - 分类列表改按英文名字母序（A→Z）：APEX / 暗区突围 Arena Breakout / 战地风云 Battlefield / 使命召唤 Call of Duty / CS2 / 三角洲行动 Delta Force / 逃离塔科夫 Escape from Tarkov / PUBG / 彩虹六号 Rainbow Six / VALORANT；DEFAULT_GAME 固定为 cs2（不再依赖列表首位），未知或已废弃的 key 一律回落到 CS2
 
 - 各分类的默认起点/区间改按各游戏自己的设定：CS2 默认 2.50（原 1.73）、VALORANT 默认 0.50（原 0.54）、APEX 区间下限 1.00（Apex 滑杆最低就是 1.0）；启动时若上次存的起点不在当前分类区间内（例如 PUBG 的 50 拿到 CS2 上），自动退回该游戏的出厂默认值，不再把非法起点带进去
+
+- 标定训练场从「只在正前方左右摆」改成整圈：12 轮的偏转角扩到 26°~164°（左右交替），每轮都要真的转身；每轮目标球的距离在 3.0~6.6 米之间轮换（ROUND_DISTANCES），球按世界尺寸不做缩放，远处在屏幕上明显更小；命中角半径改为按距离换算（ball_angle_radius），避免准星压在球边上却不算命中。BALL_DIST 收拢到 session 一处，scene 直接引用
+
+- 标定目标改成只落在正前方那面墙上：水平偏转角收到 14°~40°（都在 90° 水平视野内），新增 ROUND_HEIGHTS（-0.75~+0.95 米）上下错开，距离仍 3.0~6.6 米轮换——左右、高低、远近三轴都在正面这一面里取遍，不再需要转身；RoundPlan / place_round 增加 height 参数
