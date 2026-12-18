@@ -81,6 +81,19 @@ RECENT_Y = 540
 BOARD_PAD = 24
 BOARD_HEAD_H = 60
 UNREAD_DOT = "#e0604a"
+# 首页左侧：程序简介与三步训练流程
+HOME_INTRO_TITLE_Y = 252
+HOME_INTRO_TOP = 270
+HOME_INTRO_H = 64
+HOME_INTRO_LINE_Y = 362
+HOME_STEPS_TITLE_Y = 396
+HOME_STEP_TOP = 416
+HOME_STEP_PITCH = 76
+HOME_STEP_KEYS = (
+    ("home.step1_title", "home.step1_desc"),
+    ("home.step2_title", "home.step2_desc"),
+    ("home.step3_title", "home.step3_desc"),
+)
 ERROR_COLOR = "#d0654a"
 
 _INPUT_QSS = f"""
@@ -938,7 +951,7 @@ class MainView(QWidget):
         return doc
 
     def _paint_home_page(self, painter, area):
-        """首页：左侧预留，右侧公告板显示当前公告与往期。"""
+        """首页：左侧程序简介与训练流程，右侧公告板显示当前公告与往期。"""
         x0 = RAIL_W + PAGE_PAD
         painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
         painter.setPen(QColor(theme.TEXT))
@@ -948,8 +961,47 @@ class MainView(QWidget):
         painter.setPen(QColor(theme.TEXT_DIM))
         painter.drawText(QPointF(x0, DESC_Y), tr("home.page_subtitle"))
 
+        self._paint_home_intro(painter, x0)
         board, content = self._board_rects()
         self._paint_announcement_board(painter, board, content)
+
+    def _paint_home_intro(self, painter, x0):
+        """首页左侧：一句概述 + 三步训练流程，与右侧公告板左右分栏。"""
+        width = LEFT_COL_W - 16
+
+        painter.setFont(ui_font(19, QFont.Weight.DemiBold, 0.5))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, HOME_INTRO_TITLE_Y), tr("home.intro_title"))
+
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(x0, HOME_INTRO_TOP, width, HOME_INTRO_H),
+                         Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
+                         | Qt.AlignmentFlag.AlignTop, tr("home.intro_desc"))
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(x0, HOME_INTRO_LINE_Y),
+                         QPointF(x0 + LEFT_COL_W, HOME_INTRO_LINE_Y))
+
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(x0, HOME_STEPS_TITLE_Y), tr("home.steps_title"))
+
+        for index, (title_key, desc_key) in enumerate(HOME_STEP_KEYS):
+            top = HOME_STEP_TOP + index * HOME_STEP_PITCH
+            painter.setFont(_mono_font(11, QFont.Weight.Medium))
+            painter.setPen(QColor(theme.TEXT_FAINT))
+            painter.drawText(QPointF(x0, top + 8), f"0{index + 1}")
+
+            painter.setFont(ui_font(13, QFont.Weight.DemiBold))
+            painter.setPen(QColor(theme.TEXT))
+            painter.drawText(QPointF(x0 + 30, top + 9), tr(title_key))
+
+            painter.setFont(ui_font(11))
+            painter.setPen(QColor(theme.TEXT_DIM))
+            painter.drawText(QRectF(x0 + 30, top + 17, width - 30, 42),
+                             Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
+                             | Qt.AlignmentFlag.AlignTop, tr(desc_key))
 
     def _paint_announcement_board(self, painter, board, content):
         painter.setPen(QPen(QColor(theme.EDGE), 1))
