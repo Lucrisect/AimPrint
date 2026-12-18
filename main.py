@@ -8,6 +8,7 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 import ctypes
 import os
 import sys
+import threading
 
 import config
 from config import APP_USER_MODEL_ID, APP_VERSION
@@ -123,11 +124,11 @@ def main():
         calib_main([arg for arg in argv if arg != "--calibrate"])
         return
 
-    from PySide6.QtCore import QProcess, QTimer
+    from PySide6.QtCore import QObject, QProcess, QTimer, Signal
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
-    from src.core import i18n, paths, settings, updater
+    from src.core import announcement, i18n, paths, settings, updater
     from src.ui.about_view import AboutView
     from src.ui.frame import PUSH_DURATION, ShellWindow
     from src.ui.main_view import MainView
@@ -321,6 +322,19 @@ def main():
     thanks_view.section_requested.connect(
         lambda key: on_section_requested(thanks_view, key))
     settings_view.language_changed.connect(apply_language)
+
+    # 公告板：每次启动在后台拉取一次，界面上先显示本地缓存，结果回到主线程再刷新
+    class _AnnouncementBridge(QObject):
+        loaded = Signal(object)
+
+    announce_bridge = _AnnouncementBridge()
+    announce_bridge.loaded.connect(main_view.apply_announcement)
+
+    def fetch_announcement():
+        announce_bridge.loaded.emit(announcement.refresh())
+
+    threading.Thread(target=fetch_announcement, daemon=True,
+                     name="aimprint-announcement").start()
 
     splash.start()
 
