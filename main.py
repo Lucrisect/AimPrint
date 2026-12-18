@@ -8,6 +8,7 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 import ctypes
 import os
 import sys
+import threading
 
 import config
 from config import APP_USER_MODEL_ID, APP_VERSION
@@ -65,13 +66,14 @@ def is_compiled():
     return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
 
-def range_command(sens):
+def range_command(sens, mode="free", lang="zh_CN"):
     """构造训练场进程：返回 (程序, 参数, 工作目录)。
 
     Nuitka 打包后 sys.executable 指向包内并不存在的 python.exe，直接启动会报
     “系统找不到指定的文件”；打包态要用当前 exe 本身（sys.argv[0]）。
+    mode 为 free（自由训练）或 click（点小球）；lang 决定点小球界面文案。
     """
-    args = ["--sens", f"{sens:.6g}"]
+    args = ["--sens", f"{sens:.6g}", "--mode", mode, "--lang", lang]
     if is_compiled():
         return os.path.abspath(sys.argv[0]), ["--range"] + args, None
     root = os.path.dirname(os.path.abspath(__file__))
@@ -122,11 +124,11 @@ def main():
         calib_main([arg for arg in argv if arg != "--calibrate"])
         return
 
-    from PySide6.QtCore import QProcess, QTimer
+    from PySide6.QtCore import QObject, QProcess, QTimer, Signal
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
-    from src.core import i18n, paths, settings, updater
+    from src.core import announcement, i18n, paths, settings, updater
     from src.ui.about_view import AboutView
     from src.ui.frame import PUSH_DURATION, ShellWindow
     from src.ui.main_view import MainView
@@ -229,17 +231,18 @@ def main():
             return
         range_proc = None
         restore_window()
+        main_view.refresh_records()
         crashed = status == QProcess.ExitStatus.CrashExit or code != 0
         if crashed:
             main_view.show_notice("home.notice_launch_failed")
 
-    def start_range():
+    def start_range(mode="free"):
         # 另起进程进入全屏靶场，主窗口先让开；靶场退出后恢复
         nonlocal range_proc
         if range_proc is not None and range_proc.state() != QProcess.ProcessState.NotRunning:
             return
         sens, _dpi = settings.load_calibration_start()
-        program, args, workdir = range_command(sens)
+        program, args, workdir = range_command(sens, mode, i18n.get_language())
         proc = QProcess(window)
         if workdir:
             proc.setWorkingDirectory(workdir)
@@ -266,6 +269,7 @@ def main():
         calib_proc = None
         restore_window()
         main_view.refresh_baseline()
+        main_view.refresh_records()
         crashed = status == QProcess.ExitStatus.CrashExit or code != 0
         if crashed:
             main_view.show_notice("home.notice_calib_failed")
@@ -318,6 +322,19 @@ def main():
     thanks_view.section_requested.connect(
         lambda key: on_section_requested(thanks_view, key))
     settings_view.language_changed.connect(apply_language)
+
+    # 公告板：每次启动在后台拉取一次，界面上先显示本地缓存，结果回到主线程再刷新
+    class _AnnouncementBridge(QObject):
+        loaded = Signal(object)
+
+    announce_bridge = _AnnouncementBridge()
+    announce_bridge.loaded.connect(main_view.apply_announcement)
+
+    def fetch_announcement():
+        announce_bridge.loaded.emit(announcement.refresh())
+
+    threading.Thread(target=fetch_announcement, daemon=True,
+                     name="aimprint-announcement").start()
 
     splash.start()
 

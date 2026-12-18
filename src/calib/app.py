@@ -18,8 +18,9 @@ from src.calib.games import by_key
 from src.calib.hud import CalibHud
 from src.calib.render import CalibRenderer
 from src.calib.scene import CalibScene
-from src.calib.session import (DEFAULT_PRESET, PRESETS, CalibrationSession)
-from src.core import calib_store
+from src.calib.session import (BALL_ANGLE_RADIUS, DEFAULT_PRESET, M_YAW,
+                               PRESETS, CalibrationSession)
+from src.core import calib_store, record_store
 from src.range.scene import CAMERA_POS, ViewModel
 
 DEFAULT_SENS = 2.0
@@ -65,6 +66,9 @@ class CalibApp(ShowBase):
         self._skip_mouse = 0
         self._resolved = False
         self._finish_at = None
+        # 汇总页出现即记一条标定记录（applied=False）；点“设为标定值”后原位改成 True
+        self._summary_recorded = False
+        self._summary_record_id = None
         # 先停在准备首页选择判定档位，点“开始标定”后才锁定鼠标进入第一轮
         self._stage = "setup"
         self.preset = preset if preset in PRESETS else DEFAULT_PRESET
@@ -330,6 +334,10 @@ class CalibApp(ShowBase):
             self.hud.show_summary(self.session.summary)
             self.scene.set_hot(False)
             self.hud.set_crosshair_hot(False)
+            # 不设置也先记下来，点“设为标定值”后再把这条改成已应用
+            if not self._summary_recorded:
+                self._summary_recorded = True
+                self._record_summary(False)
 
         if self.session.state == "tracking":
             self.hud.set_tracking()
@@ -364,4 +372,22 @@ class CalibApp(ShowBase):
         except OSError as error:
             print(f"[calib] 保存标定结果失败：{error}")
             return False
+        # 标定值写入成功后，把汇总页那条记录原位标成已应用（失败则补记一条）
+        self._record_summary(True)
         return True
+
+    def _record_summary(self, applied):
+        """写/更新本次标定的训练记录；完整汇总照存，applied 标明是否设为标定值。"""
+        summary = self.session.summary
+        if summary is None:
+            return None
+        payload = summary.as_dict()
+        payload["applied"] = bool(applied)
+        if (self._summary_record_id is not None
+                and record_store.update_record(self._summary_record_id, payload)):
+            return self._summary_record_id
+        record = record_store.add_record("calibration", payload)
+        if record is None:
+            return None
+        self._summary_record_id = record.get("id")
+        return self._summary_record_id
