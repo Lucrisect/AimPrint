@@ -1,4 +1,4 @@
-"""
+﻿"""
 session
 标定引导的测量状态机（纯 Python，不依赖 Panda3D）：
 12 轮分 4 组、每组 3 轮左右交替跟转。每组结束按组内中位数判断当前灵敏度
@@ -229,7 +229,7 @@ def _median(values):
 
 def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
               match_tol=MATCH_TOL, ci_limit=CI_LIMIT_PCT,
-              preset=DEFAULT_PRESET):
+              preset=DEFAULT_PRESET, yaw=M_YAW):
     """汇总全部轮次：最终建议值以最后一组的结论为准，离散度取后 10 次估算。"""
     blocks = list(blocks or [])
     valid = [r for r in results if r.valid and r.counts360 > 0.0]
@@ -256,7 +256,7 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
         ratio_median = _median([r.ratio for r in usable])
         verdict = _verdict_for(ratio_median, match_tol)
         verified = False
-        suggested_sens = _round_sens(360.0 / (counts_median * M_YAW))
+        suggested_sens = _round_sens(360.0 / (counts_median * yaw))
     else:
         ratio_median = 0.0
         verdict = "match"
@@ -265,7 +265,7 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
 
     # counts/360 与建议灵敏度保持同一口径，主界面上的等价换算才对得上
     if counts_median > 0.0 or last is not None:
-        counts360 = 360.0 / (suggested_sens * M_YAW)
+        counts360 = 360.0 / (suggested_sens * yaw)
     else:
         counts360 = 0.0
 
@@ -302,9 +302,11 @@ class CalibrationSession:
 
     def __init__(self, sens, dpi=None, total_rounds=TOTAL_ROUNDS,
                  angles=ROUND_ANGLES, block_size=BLOCK_SIZE,
-                 preset=DEFAULT_PRESET):
+                 preset=DEFAULT_PRESET, yaw=M_YAW):
         if sens is None or not math.isfinite(sens) or sens <= 0:
             raise ValueError("sens must be a positive number")
+        # 分类口径：每 1 点 sens、每 1 个计数转多少度。CS/Apex 0.022、Valorant 0.07…
+        self.yaw = float(yaw) if yaw and yaw > 0 else M_YAW
         self.start_sens = float(sens)
         self.sens = self.start_sens
         self.dpi = float(dpi) if dpi else None
@@ -532,7 +534,7 @@ class CalibrationSession:
         counts360 = _median([r.counts360 for r in rounds])
         verdict = _verdict_for(ratio_median, self.match_tol)
         if counts360 > 0.0:
-            suggested = _round_sens(360.0 / (counts360 * M_YAW))
+            suggested = _round_sens(360.0 / (counts360 * self.yaw))
         else:
             suggested = _round_sens(self.block_sens)
         if verdict == "match":
@@ -563,5 +565,5 @@ class CalibrationSession:
                                  self.total_rounds, self.blocks,
                                  match_tol=self.match_tol,
                                  ci_limit=self.ci_limit,
-                                 preset=self.preset)
+                                 preset=self.preset, yaw=self.yaw)
         return self.summary

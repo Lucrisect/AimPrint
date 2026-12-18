@@ -43,3 +43,8 @@
 - 开机自检页的粒子枪改回与启动页同一套阈值：不再每三颗抽一颗，颗粒与配色直接取启动页的 BUCKET_WIDTHS / BUCKET_COLORS（按 0.76 收一档、取一半当方片半边长），整枪从「稀稀拉拉的点」回到启动页那种细密连贯的暖铜颗粒，密集处仍能看清一颗颗方片而不是实心块
 
 - 枪的粒子再细密一档：颗粒按 0.52 折（原 0.76），并在每颗旁边补一颗按索引错开 1.5 倍半径的细点——点没有被复制成噪点，但细颗粒的覆盖补上了，读起来是一层更细的网
+
+- 标定入口改成「分类 → 项目」两层结构：分类 01「一次定位」下挂第一个项目「灵敏度标定」（起点灵敏度 / DPI / 开始标定整组收进项目卡，选中态用左侧强调条 + 「当前」标注）；卡片高度随 DPI 展开/收起自适应。新增文案 key：home.category / home.category_1 / home.item_sens / home.current（中英各一份）
+
+- 标定按游戏分分类：新增 src/calib/games.py（CS2 / VALORANT / APEX / OVERWATCH 2，各自的 yaw、默认起点与取值范围），主界面分类条改成四个胶囊，切换即换默认灵敏度与 counts/360 口径；现有标定保留为分类下的项目「一次定位 · 灵敏度标定」，卡片右侧实时显示该口径的 counts/360
+- 分类口径打通到标定进程：settings 存 game（load_calibration_game / save_calibration_start(…, game)），launch 传给 CalibApp → CalibrationSession(yaw=…) → 视角换算与 HUD 的 counts 全用该游戏的 yaw；summarize 也按 yaw 出建议值

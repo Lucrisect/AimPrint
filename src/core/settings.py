@@ -17,6 +17,7 @@ KEY_SKIP_INTRO = "skip_intro"
 SECTION_CALIBRATION = "calibration"
 KEY_START_SENS = "start_sens"
 KEY_DPI = "dpi"
+KEY_GAME = "game"        # 标定分类（游戏口径）：cs2 / valorant / apex / overwatch
 DEFAULT_START_SENS = 2.0
 
 
@@ -92,7 +93,13 @@ def load_calibration_start():
     return (sens if sens is not None else DEFAULT_START_SENS), dpi
 
 
-def save_calibration_start(sens, dpi=None):
+def load_calibration_game():
+    """上次选的标定分类（游戏口径）；没存过或值非法时返回空串，由调用方回落到默认。"""
+    parser = _read()
+    return parser.get(SECTION_CALIBRATION, KEY_GAME, fallback="").strip()
+
+
+def save_calibration_start(sens, dpi=None, game=None):
     """保存标定起点（sens 必填，dpi 可为空），保留文件里的其它项。"""
     if _positive_float(sens) is None:
         return False
@@ -107,6 +114,8 @@ def save_calibration_start(sens, dpi=None):
             parser.remove_option(SECTION_CALIBRATION, KEY_DPI)
     else:
         parser.set(SECTION_CALIBRATION, KEY_DPI, _format_number(float(dpi)))
+    if game:
+        parser.set(SECTION_CALIBRATION, KEY_GAME, str(game))
     paths.ensure_dirs()
     with open(paths.config_file(), "w", encoding="utf-8") as fh:
         parser.write(fh, space_around_delimiters=False)

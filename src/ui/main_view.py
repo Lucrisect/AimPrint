@@ -16,6 +16,7 @@ from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
                            QPainter, QPainterPath, QPen, QRadialGradient)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
+from src.calib import games
 from src.core import calib_store, settings
 from src.core.i18n import tr
 from src.ui import theme
@@ -44,21 +45,30 @@ LEFT_COL_W = 470
 COL_GAP = 40
 TITLE_Y = 176
 DESC_Y = 190
-LABEL_Y = 246
-SENS_TOP = 258
+# 分类 → 项目：分类条、项目卡。标定入口的第一层是「分类 01 · 一次定位」，
+# 现有的灵敏度标定就是这一层里的第一个项目
+CATEGORY_Y = 228
+# 分类胶囊：一个游戏一格，宽度按品牌名的字数量好，命中区与绘制共用同一组数
+CATEGORY_CHIP_H = 24
+CATEGORY_CHIP_GAP = 8
+CATEGORY_CHIP_W = {"cs2": 56.0, "valorant": 92.0, "apex": 62.0, "overwatch": 108.0}
+CARD_TOP = 240
+ITEM_Y = 266
+LABEL_Y = 296
+SENS_TOP = 306
 INPUT_H = 46
 SENS_W = 220
-DPI_TOGGLE_Y = 308
-DPI_LABEL_Y = 362
-DPI_TOP = 372
+DPI_TOGGLE_Y = 356
+DPI_LABEL_Y = 394
+DPI_TOP = 404
 DPI_W = 160
 BTN_W = 200
-BTN_CLOSED_Y = 350
-BTN_OPEN_Y = 438
+BTN_CLOSED_Y = 402
+BTN_OPEN_Y = 466
 RANGE_BTN_Y = 258
 PANEL_TOP = 146
 PANEL_H = 316
-RECENT_Y = 540
+RECENT_Y = 560
 ERROR_COLOR = "#d0654a"
 
 _INPUT_QSS = f"""
@@ -157,6 +167,8 @@ class MainView(QWidget):
 
         sens, dpi = settings.load_calibration_start()
         self._dpi_open = dpi is not None
+        # 分类：按游戏口径分（CS2 / VALORANT / APEX / OVERWATCH 2），默认沿用上次选的
+        self._game = games.by_key(settings.load_calibration_game())
 
         self._sens_edit = self._make_edit("2.00")
         self._sens_edit.setText(_format_sens(sens))
@@ -223,6 +235,8 @@ class MainView(QWidget):
             "panel_w": max(260, right - panel_x),
             "btn_y": btn_y,
             "hint_y": btn_y + INPUT_H + 28,
+            # 项目卡把整组控件框住：底边压在按钮下面 20px
+            "card_h": btn_y + INPUT_H + 20 - CARD_TOP,
         }
 
     def _layout_home(self):
@@ -261,6 +275,38 @@ class MainView(QWidget):
         self._set_field_error(self._dpi_edit, False)
         self.update()
 
+    # ---------- 分类（游戏口径） ----------
+
+    def _category_rects(self):
+        """分类胶囊的命中区，与 _paint_home 里画的是同一组矩形。"""
+        x0 = self._home_metrics()["x0"]
+        rects = []
+        x = x0 + 44.0
+        for game in games.GAMES:
+            width = CATEGORY_CHIP_W.get(game.key, 72.0)
+            rects.append((game, QRectF(x, CATEGORY_Y - 17.0, width, CATEGORY_CHIP_H)))
+            x += width + CATEGORY_CHIP_GAP
+        return rects
+
+    def _set_game(self, key):
+        """切分类：起点灵敏度换成该游戏的默认值，提示行清空。"""
+        game = games.by_key(key)
+        if game.key == self._game.key:
+            return
+        self._game = game
+        self._sens_edit.setText(_format_sens(game.default))
+        self._notice_key = None
+        self._set_field_error(self._sens_edit, False)
+        dpi = None
+        text = self._dpi_edit.text().strip() if self._dpi_open else ""
+        if text:
+            try:
+                dpi = float(text)
+            except ValueError:
+                dpi = None
+        settings.save_calibration_start(game.default, dpi, game.key)
+        self.update()
+
     @staticmethod
     def _set_field_error(edit, error):
         error = bool(error)
@@ -276,12 +322,24 @@ class MainView(QWidget):
         self._notice_key = key
         self.update()
 
+    def _live_counts(self):
+        """按当前分类的口径把输入框里的灵敏度换算成 counts/360；非法值返回 None。"""
+        try:
+            sens = float(self._sens_edit.text().strip())
+        except ValueError:
+            return None
+        if not math.isfinite(sens) or sens <= 0:
+            return None
+        return self._game.counts_per_360(sens)
+
     def _submit(self):
         try:
             sens = float(self._sens_edit.text().strip())
         except ValueError:
             sens = None
-        sens_ok = sens is not None and math.isfinite(sens) and sens > 0
+        # 各游戏的灵敏度取值范围不同：越界按「灵敏度非法」处理，不做静默钳制
+        sens_ok = (sens is not None and math.isfinite(sens) and sens > 0
+                   and self._game.low <= sens <= self._game.high)
 
         dpi_text = self._dpi_edit.text().strip() if self._dpi_open else ""
         dpi = None
@@ -305,7 +363,7 @@ class MainView(QWidget):
             self.update()
             return
 
-        settings.save_calibration_start(sens, dpi)
+        settings.save_calibration_start(sens, dpi, self._game.key)
         self._notice_key = "home.calib_starting"
         self.update()
         self.calibration_requested.emit(sens, dpi)
@@ -361,7 +419,7 @@ class MainView(QWidget):
                 self._dpi_link.setText(tr("home.dpi_hide"))
                 self._layout_home()
         try:
-            settings.save_calibration_start(sens, dpi)
+            settings.save_calibration_start(sens, dpi, self._game.key)
         except OSError as error:
             # 输入框仍已回填；配置写入失败只记录，不影响本次界面刷新
             print(f"[main] 保存标定起点失败：{error}")
@@ -710,7 +768,11 @@ class MainView(QWidget):
         painter.restore()
 
     def _paint_home(self, painter, area):
-        """标定入口页：左列起点输入（控件由容器承载），右列当前基准与底部最近结果。"""
+        """标定入口页：分类 01「一次定位」下挂第一个项目（灵敏度标定）。
+
+        左列自上而下是分类条 → 项目卡（卡里是起点灵敏度 / DPI / 开始标定），
+        右列仍是当前基准与底部最近结果。
+        """
         m = self._home_metrics()
         x0, right = m["x0"], m["right"]
 
@@ -725,14 +787,54 @@ class MainView(QWidget):
                          Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
                          | Qt.AlignmentFlag.AlignTop, tr("home.subtitle"))
 
+        # 分类条：一行游戏胶囊，选中的那个用强调色描边
+        painter.setFont(ui_font(10, QFont.Weight.DemiBold, 1.6))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(x0, CATEGORY_Y + 4), tr("home.category"))
+        for game, chip in self._category_rects():
+            active = game.key == self._game.key
+            if active:
+                painter.setPen(QPen(QColor(theme.ACCENT_HI), 1.2))
+                painter.setBrush(QColor(theme.ACCENT_HI).lighter(120))
+                fill = QColor(theme.ACCENT_HI)
+                fill.setAlpha(26)
+                painter.setBrush(fill)
+            else:
+                painter.setPen(QPen(QColor(theme.EDGE), 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(chip.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+            painter.setFont(ui_font(10, QFont.Weight.DemiBold, 0.8))
+            painter.setPen(QColor(theme.ACCENT_HI if active else theme.TEXT_DIM))
+            painter.drawText(chip, Qt.AlignmentFlag.AlignCenter, game.name)
+
+        # 项目卡：整张卡是一个项目，选中态用左侧一道强调条表示
+        card = QRectF(x0 - 16, CARD_TOP, LEFT_COL_W + 16, m["card_h"])
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.setBrush(QColor(255, 255, 255, 6))
+        painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(theme.ACCENT_HI))
+        painter.drawRoundedRect(
+            QRectF(card.left() + 1.0, ITEM_Y - 16.0, 2.0, 20.0), 1.0, 1.0)
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 0.4))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, ITEM_Y),
+                         f"{tr('home.category_1')} · {tr('home.item_sens')}")
+        painter.setFont(ui_font(10))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(x0 + 150, ITEM_Y), tr("home.current"))
+
         painter.setFont(ui_font(12, QFont.Weight.DemiBold))
         painter.setPen(QColor(theme.TEXT))
         painter.drawText(QPointF(x0, LABEL_Y), tr("home.start_label"))
 
         painter.setFont(ui_font(11))
         painter.setPen(QColor(theme.TEXT_FAINT))
-        painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28),
-                         tr("home.start_hint"))
+        note = self._game.note
+        counts = self._live_counts()
+        if counts:
+            note = f"{note} · {counts:.0f} counts/360"
+        painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28), note)
 
         if self._dpi_open:
             painter.setFont(ui_font(12, QFont.Weight.DemiBold))
@@ -962,4 +1064,11 @@ class MainView(QWidget):
                 self._switch_to(nav)
                 event.accept()
                 return
+            if self._active == 0:
+                # 分类胶囊：点哪个游戏就切到哪个口径
+                for game, chip in self._category_rects():
+                    if chip.contains(pos):
+                        self._set_game(game.key)
+                        event.accept()
+                        return
         super().mousePressEvent(event)
