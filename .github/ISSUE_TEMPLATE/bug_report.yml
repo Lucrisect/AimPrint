@@ -1,0 +1,74 @@
+---
+name: Bug 反馈
+description: 报告一个缺陷。请注明应用版本号与运行环境
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 感谢提交 Bug
+
+        AimPrint 当前仅提供 Windows 版本（目标训练 / 灵敏度标定 / 靶场）。
+        请基于最新的 AimPrint 正式版复现问题，并尽量提供完整的复现信息，便于快速定位。
+
+  - type: input
+    id: app_version
+    attributes:
+      label: 应用版本号
+      description: 在应用「关于」页查看，形如 1.0.0.0
+      placeholder: 例如 1.0.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 操作系统
+      description: 你在哪个系统上遇到此问题？（AimPrint 目前仅支持 Windows）
+      options:
+        - Windows 10
+        - Windows 11
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 问题描述
+      description: 请清晰简要描述你遇到的问题，以及所在的模块（标定 / 自由训练 / 点小球 / 记录 / 设置等）
+      placeholder: 发生了什么事...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 详细描述复现该问题的步骤
+      placeholder: |
+        1. 打开应用
+        2. 点击...
+        3. 观察到...
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      description: 你期望的正确表现是什么
+      placeholder: 本来应该...
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志 / 截图
+      description: 如有报错信息、控制台日志或截图，请附上，能显著加快定位
+      render: shell
+    validations:
+      required: false

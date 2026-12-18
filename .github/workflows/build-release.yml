@@ -1,0 +1,86 @@
+# AimPrint 发布流水线（仅 Windows）
+# 直接复用仓库内的打包链路：
+#   build\build.bat        -> build\dist\main.dist\AimPrint.exe（Nuitka，版本与署名取自 config.py）
+#   build\build_setup.bat  -> build\dist\AimPrint_Setup.exe  （Inno Setup，协议页与 LICENSE 取自 build/）
+# 发版 tag（main-R*）的版本号应与 config.APP_VERSION 一致。
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'main-R*'
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: AimPrint
+  WIN_ASSET: AimPrint_Setup.exe
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 准备 Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: 安装依赖
+        shell: pwsh
+        run: python -m pip install --upgrade pip; pip install -r requirements.txt
+
+      - name: Nuitka 打包
+        shell: pwsh
+        run: |
+          cmd /c "build\build.bat ci"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Inno Setup 编译安装包
+        shell: pwsh
+        run: |
+          cmd /c "build\build_setup.bat ci"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: build/dist/${{ env.WIN_ASSET }}
+          if-no-files-found: error
+
+  release:
+    needs: [build-windows]
+    if: ${{ always() && needs.build-windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          TITLE="${APP_NAME}_R${GITHUB_REF_NAME#main-R}"
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$TITLE"
+          else
+            gh release create "$TAG" dist/* --title "$TITLE"
+          fi
