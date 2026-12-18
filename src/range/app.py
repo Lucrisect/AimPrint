@@ -1,7 +1,12 @@
 """
 app
-训练场独立程序（Panda3D，不依赖 Qt）：全屏第一人称射击场，鼠标控制视角，
-左键射击，左上角显示当前灵敏度、counts/360、弹速与命中统计。
+训练场独立程序（Panda3D，不依赖 Qt）：全屏第一人称射击场，鼠标控制视角。
+两种模式：
+- free（自由训练）：固定靶、移动靶与掩体，左键射击，左上角显示灵敏度、
+  counts/360、弹速与命中统计；
+- click（点小球）：先选 15 / 35 / 50 颗小球，再用当前灵敏度逐颗击破，
+  统计命中率、子弹消耗与灵敏度表现适配度；射击特效与自由训练同一套
+  （枪口焰、后坐力与弹道光带）。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -16,16 +21,22 @@ from panda3d.core import Filename, Vec3, WindowProperties
 from direct.showbase.ShowBase import ShowBase
 
 from src.core import paths
+from src.range.click_hud import ClickHud
+from src.range.clicker import (BALL_ANGLE_RADIUS, CLICK_TIERS,
+                               DEFAULT_CLICK_COUNT, M_YAW, ClickSession)
 from src.range.hud import RangeHud
 from src.range.render import RangeRenderer
-from src.range.scene import CAMERA_POS, RangeScene, ViewModel
+from src.range.scene import (CAMERA_POS, RangeScene, ViewModel,
+                             click_ball_position)
 
 # CS 系口径：θ(度) = counts × sens × m_yaw
-M_YAW = 0.022
 DEFAULT_SENS = 2.0
 DEFAULT_BULLET_SPEED = 120.0  # m/s，慢于真实弹速，便于看清飞行时间与提前量
 DEFAULT_FOV = 90.0
 MOUSE_DELTA_CLAMP = 600
+MODES = ("free", "click")
+# 点小球最后一颗命中后，等弹道飞到球位再弹出汇总，留一点命中反馈时间
+CLICK_FINISH_HOLD = 0.16
 
 
 def load_start_sens():
@@ -64,10 +75,13 @@ class _PendingShot:
 
 class RangeApp(ShowBase):
     def __init__(self, sens=None, bullet_speed=DEFAULT_BULLET_SPEED,
-                 lock_mouse=True, fov=DEFAULT_FOV):
+                 lock_mouse=True, fov=DEFAULT_FOV, mode="free",
+                 lang="zh_CN", click_count=DEFAULT_CLICK_COUNT):
         super().__init__()
         self.disableMouse()
 
+        self.mode = mode if mode in MODES else "free"
+        self._lang = lang
         self.sens = float(sens) if (sens is not None and sens > 0) else load_start_sens()
         self.bullet_speed = max(float(bullet_speed), 1.0)
         self._lock_enabled = bool(lock_mouse)
@@ -85,23 +99,57 @@ class RangeApp(ShowBase):
         self._hits = 0
         self._pending = []
 
+        # 点小球状态：click_setup（选数量）→ click（击破中）
+        # → click_finish（最后一发的弹道收尾）→ summary（结果汇总）
+        self._stage = "click_setup"
+        self._click_total = (click_count if click_count in CLICK_TIERS
+                             else DEFAULT_CLICK_COUNT)
+        self.click_session = None
+        self.click_summary = None
+        self._click_finish_at = None
+        self._pending_bursts = []
+
         self._setup_appearance(fov)
         self._setup_fonts()
         self.scene = RangeScene(self.render, self._font_bold, self.loader)
         self.viewmodel = ViewModel(self.camera, self.loader)
         self.scene.update(0.0)
         self.renderer = RangeRenderer(self, self.scene, self.viewmodel)
-        self.hud = RangeHud(self, self._font_label, self._font_mono,
-                            self._font_ui, self._cjk_ok)
+
+        self.hud = None
+        self.click_hud = None
+        if self.mode == "free":
+            self.hud = RangeHud(self, self._font_label, self._font_mono,
+                                self._font_ui, self._cjk_ok)
+        else:
+            if self._lang == "zh_CN" and not self._cjk_ok:
+                self._lang = "en_US"
+            self.scene.set_targets_visible(False)
+            self.click_hud = ClickHud(self, self._font_label, self._font_mono,
+                                      self._font_ui, self._cjk_ok,
+                                      self._lang, self.sens)
+
         self._apply_camera()
-        self._update_hud()
+        if self.mode == "free":
+            self._update_hud()
 
         self.accept("escape", self._quit)
-        self.accept("mouse1", self._shoot)
+        if self.mode == "free":
+            self.accept("mouse1", self._shoot)
+        else:
+            self.accept("mouse1", self._on_click)
+            self.accept("enter", self._on_enter)
+            self.accept("mouse3", self._on_right_click)
         self.accept("window-event", self._on_window_event)
         self.taskMgr.add(self._tick, "range-tick")
 
+        if self.mode == "click":
+            self._enter_click_setup()
+
     # ---------- 初始化 ----------
+
+    def _now(self):
+        return time.perf_counter() - self._t0
 
     def _setup_appearance(self, fov):
         # 距离雾由 render.LIT_FS 计算，这里只设底色与镜头
@@ -150,24 +198,27 @@ class RangeApp(ShowBase):
         props = win.getProperties()
         active = (bool(props.getOpen()) and bool(props.getForeground())
                   and not bool(props.getMinimized()))
-        if active and self._lock_enabled and not self._locked:
+        wants_lock = (self.mode == "free"
+                      or self._stage in ("click", "click_finish"))
+        if active and self._lock_enabled and not self._locked and wants_lock:
             self._lock_mouse()
         elif not active and self._locked:
             self.release_mouse()
 
     def _poll_mouse(self):
+        """把指针锁在窗口中心并返回这一帧的鼠标增量（counts）。"""
         if not self._locked:
-            return
+            return 0.0, 0.0
         center_x, center_y = self._center
         if self._skip_mouse > 0:
             self.win.movePointer(0, center_x, center_y)
             self._skip_mouse -= 1
-            return
+            return 0.0, 0.0
         pointer = self.win.getPointer(0)
         dx = pointer.getX() - center_x
         dy = pointer.getY() - center_y
         if dx == 0 and dy == 0:
-            return
+            return 0.0, 0.0
         self.win.movePointer(0, center_x, center_y)
 
         dx = max(-MOUSE_DELTA_CLAMP, min(MOUSE_DELTA_CLAMP, dx))
@@ -181,17 +232,26 @@ class RangeApp(ShowBase):
             self._heading += 360.0
         self._pitch = max(-85.0, min(85.0, self._pitch))
         self._apply_camera()
+        return float(dx), float(dy)
 
     def _apply_camera(self):
         self.camera.setPos(CAMERA_POS)
         self.camera.setHpr(self._heading, self._pitch + self._recoil, 0.0)
 
-    # ---------- 射击 ----------
+    def _mouse_pos(self):
+        """系统光标位置转到 aspect2d 坐标（与面板按钮同一坐标系）。"""
+        watcher = self.mouseWatcherNode
+        if watcher is None or not watcher.hasMouse():
+            return None, None
+        aspect = self.getAspectRatio()
+        return float(watcher.getMouseX()) * aspect, float(watcher.getMouseY())
+
+    # ---------- 自由训练：射击 ----------
 
     def _shoot(self):
         if self._lock_enabled and not self._locked:
             return
-        now = time.perf_counter() - self._t0
+        now = self._now()
         matrix = self.camera.getMat(self.render)
         forward = Vec3(matrix.xformVec(Vec3(0.0, 1.0, 0.0)))
         right = Vec3(matrix.xformVec(Vec3(1.0, 0.0, 0.0)))
@@ -204,19 +264,25 @@ class RangeApp(ShowBase):
         target, end, flight = self.scene.hit_test(
             origin, forward, now, self.bullet_speed)
         duration = max(flight, 0.001)
-        # 弹道从视线右下方一点出发，收敛到准星指向的弹着点；
-        # 起点放远一些，避免近处偏移在透视下被放大成横跨半屏的线
-        start = Vec3(
-            origin[0] + forward[0] * 1.2 + right[0] * 0.07 - up[0] * 0.05,
-            origin[1] + forward[1] * 1.2 + right[1] * 0.07 - up[1] * 0.05,
-            origin[2] + forward[2] * 1.2 + right[2] * 0.07 - up[2] * 0.05,
-        )
+        start = self._tracer_start(origin, forward, right, up)
         self.scene.spawn_tracer(start, end, now, duration)
         self._pending.append(_PendingShot(now + duration, target))
         self._shots += 1
         self.viewmodel.fire(now)
         self._recoil = min(self._recoil + 1.3, 3.4)
         self._apply_camera()
+
+    @staticmethod
+    def _tracer_start(origin, forward, right, up):
+        """弹道起点：从视线右下方一点出发，收敛到准星指向的弹着点。
+
+        起点放远一些，避免近处偏移在透视下被放大成横跨半屏的线。
+        """
+        return Vec3(
+            origin[0] + forward[0] * 1.2 + right[0] * 0.07 - up[0] * 0.05,
+            origin[1] + forward[1] * 1.2 + right[1] * 0.07 - up[1] * 0.05,
+            origin[2] + forward[2] * 1.2 + right[2] * 0.07 - up[2] * 0.05,
+        )
 
     def _resolve_shots(self, now):
         if not self._pending:
@@ -233,15 +299,159 @@ class RangeApp(ShowBase):
                 remaining.append(shot)
         self._pending = remaining
 
+    # ---------- 点小球：阶段流转 ----------
+
+    def _enter_click_setup(self):
+        """选小球数量：释放鼠标与光标，重置视角并隐藏小球。"""
+        self._stage = "click_setup"
+        self._click_finish_at = None
+        self.release_mouse()
+        self._heading = 0.0
+        self._pitch = 0.0
+        self._recoil = 0.0
+        self._apply_camera()
+        self._pending_bursts = []
+        self.click_session = None
+        self.click_summary = None
+        self.scene.hide_click_ball()
+        self.scene.set_click_ball_hot(False)
+        self.click_hud.set_crosshair_hot(False)
+        self.click_hud.show_setup(self._click_total, self.sens)
+
+    def _choose_click_count(self, count):
+        if self._stage != "click_setup" or count not in CLICK_TIERS:
+            return
+        if count == self._click_total:
+            return
+        self._click_total = count
+        self.click_hud.select_setup(count)
+
+    def _begin_click_run(self):
+        """点击“开始”：锁定鼠标，用当前灵敏度进入点小球。"""
+        if self._stage != "click_setup":
+            return
+        self._stage = "click"
+        self.click_hud.hide_setup()
+        self._heading = 0.0
+        self._pitch = 0.0
+        self._recoil = 0.0
+        self._apply_camera()
+        self.click_session = ClickSession(self._click_total, self.sens)
+        ball = self.click_session.start(self._now(), 0.0, 0.0)
+        self.scene.place_click_ball(ball.yaw, ball.pitch)
+        self.click_hud.start_run(self._click_total, self.sens,
+                                 self.bullet_speed,
+                                 360.0 / (self.sens * M_YAW))
+        if self._lock_enabled:
+            self._lock_mouse()
+
+    def _click_shoot(self):
+        """点小球阶段左键开枪：结算命中，并复用自由训练的枪口焰 / 后坐 / 弹道光带。"""
+        session = self.click_session
+        if (self._stage != "click" or session is None
+                or session.state != "running"):
+            return
+        if self._lock_enabled and not self._locked:
+            return
+        now = self._now()
+        t = now
+        prev_ball = session.ball
+        event = session.shoot(now, self._heading, self._pitch)
+        if event is None:
+            return
+        hit = event in ("hit", "done")
+
+        # 与自由训练一致的相机射线，用于脱靶弹道方向与弹道起点
+        matrix = self.camera.getMat(self.render)
+        forward = Vec3(matrix.xformVec(Vec3(0.0, 1.0, 0.0)))
+        right = Vec3(matrix.xformVec(Vec3(1.0, 0.0, 0.0)))
+        up = Vec3(matrix.xformVec(Vec3(0.0, 0.0, 1.0)))
+        forward.normalize()
+        right.normalize()
+        up.normalize()
+        origin = CAMERA_POS
+        if hit and prev_ball is not None:
+            end = click_ball_position(prev_ball.yaw, prev_ball.pitch)
+        else:
+            end = self.scene.ray_end(origin, forward)
+        distance = (end - origin).length()
+        duration = max(distance / self.bullet_speed, 0.001)
+        start = self._tracer_start(origin, forward, right, up)
+        self.scene.spawn_tracer(start, end, now, duration)
+
+        # 枪口焰 + 后坐
+        self.viewmodel.fire(t)
+        self._recoil = min(self._recoil + 1.3, 3.4)
+        self._apply_camera()
+
+        counts = 360.0 / (session.sens * M_YAW)
+        self.click_hud.shot(hit, session, counts)
+        if hit:
+            self._pending_bursts.append((now + duration, Vec3(end)))
+            self.click_hud.hit_feedback(t)
+            if event == "done":
+                self.scene.hide_click_ball()
+                self.click_summary = session.summary
+                self._stage = "click_finish"
+                self._click_finish_at = now + duration + CLICK_FINISH_HOLD
+            else:
+                ball = session.ball
+                if ball is not None:
+                    self.scene.place_click_ball(ball.yaw, ball.pitch)
+                    self.scene.pulse_click_ball(t)
+
+    def _enter_click_summary(self):
+        """全部击破：释放鼠标，展示点小球结果与重试 / 退出按钮。"""
+        self._stage = "summary"
+        self.release_mouse()
+        self.scene.set_click_ball_hot(False)
+        self.click_hud.set_crosshair_hot(False)
+        summary = self.click_summary or (self.click_session.summary
+                                         if self.click_session else None)
+        if summary is not None:
+            self.click_hud.show_summary(summary)
+
+    # ---------- 点小球：输入事件 ----------
+
+    def _on_click(self):
+        if self._stage == "click_setup":
+            x, z = self._mouse_pos()
+            hit = self.click_hud.hit_setup(x, z)
+            if hit == "start":
+                self._begin_click_run()
+            elif hit in CLICK_TIERS:
+                self._choose_click_count(hit)
+        elif self._stage == "click":
+            self._click_shoot()
+        elif self._stage == "summary":
+            x, z = self._mouse_pos()
+            kind = self.click_hud.hit_button(x, z)
+            if kind == "retry":
+                self._enter_click_setup()
+            elif kind == "exit":
+                self._quit()
+
+    def _on_enter(self):
+        if self._stage == "click_setup":
+            self._begin_click_run()
+        elif self._stage == "summary" and self.click_hud.has_button("retry"):
+            self._enter_click_setup()
+
+    def _on_right_click(self):
+        if self._stage == "summary":
+            self._quit()
+
     # ---------- 主循环 ----------
 
     def _tick(self, task):
+        if self.mode == "click":
+            return self._tick_click(task)
         if (self._lock_enabled and not self._locked and
                 self.win.getProperties().getForeground()):
             self._lock_mouse()
         self._poll_mouse()
 
-        now = time.perf_counter() - self._t0
+        now = self._now()
         dt = max(0.0, min(0.25, now - self._last_tick))
         self._last_tick = now
         if self._recoil > 0.0:
@@ -253,6 +463,63 @@ class RangeApp(ShowBase):
         self.renderer.update(now)
         self.hud.update(now)
         self._update_hud()
+        return task.cont
+
+    def _tick_click(self, task):
+        stage = self._stage
+        if (self._lock_enabled and not self._locked
+                and stage in ("click", "click_finish")
+                and self.win.getProperties().getForeground()):
+            self._lock_mouse()
+        dx, dy = self._poll_mouse()
+
+        now = self._now()
+        dt = max(0.0, min(0.25, now - self._last_tick))
+        self._last_tick = now
+        if self._recoil > 0.0:
+            self._recoil = max(0.0, self._recoil - dt * 11.0)
+            self._apply_camera()
+        t = now
+
+        hot = False
+        if stage == "click":
+            session = self.click_session
+            if session is not None and session.state == "running":
+                session.tick(now, self._heading, self._pitch, dx, dy)
+                error = session.aim_error(self._heading, self._pitch)
+                hot = bool(error is not None and error <= BALL_ANGLE_RADIUS)
+        elif stage == "click_finish":
+            if (self._click_finish_at is not None
+                    and now >= self._click_finish_at):
+                self._click_finish_at = None
+                self._enter_click_summary()
+                stage = self._stage
+
+        # 命中爆闪按弹道飞行时间延后出现，和自由训练的命中结算节奏一致
+        if self._pending_bursts:
+            remaining = []
+            for when, pos in self._pending_bursts:
+                if now >= when:
+                    self.scene.spawn_burst(pos, t)
+                else:
+                    remaining.append((when, pos))
+            self._pending_bursts = remaining
+
+        self.scene.set_click_ball_hot(hot)
+        self.click_hud.set_crosshair_hot(hot)
+
+        if stage == "click_setup":
+            mx, mz = self._mouse_pos()
+            self.click_hud.set_setup_hover(self.click_hud.hit_setup(mx, mz))
+            self.click_hud.update_setup(t)
+        elif stage == "summary":
+            mx, mz = self._mouse_pos()
+            self.click_hud.set_hover(self.click_hud.hit_button(mx, mz))
+
+        self.scene.update(now)
+        self.viewmodel.update(now)
+        self.renderer.update(now)
+        self.click_hud.update(t)
         return task.cont
 
     def _update_hud(self):

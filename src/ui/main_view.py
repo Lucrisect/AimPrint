@@ -55,7 +55,12 @@ DPI_W = 160
 BTN_W = 200
 BTN_CLOSED_Y = 350
 BTN_OPEN_Y = 438
-RANGE_BTN_Y = 258
+RANGE_BTN_Y = 252
+RANGE_BTN2_Y = 350
+RANGE_BTN_W = 360
+RANGE_DESC1_Y = 320
+RANGE_DESC2_Y = 418
+RANGE_HINT_Y = 472
 PANEL_TOP = 146
 PANEL_H = 316
 RECENT_Y = 540
@@ -124,7 +129,7 @@ class MainView(QWidget):
 
     settings_requested = Signal()
     calibration_requested = Signal(float, object)
-    range_requested = Signal()
+    range_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -181,14 +186,17 @@ class MainView(QWidget):
         self._layout_home()
 
     def _build_range_page(self):
-        """靶场入口的控件容器：只承载进入按钮，标题与说明由自绘内容给出。"""
+        """靶场页的两个模式入口：自由训练与点小球，标题与说明由自绘内容给出。"""
         self._range_page = QWidget(self)
         self._range_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._range_page.hide()
 
-        self._enter_btn = RowButton(tr("range.enter"), self._range_page,
-                                    accent=True, center=True)
-        self._enter_btn.clicked.connect(self.range_requested.emit)
+        self._free_btn = RowButton(tr("range.mode_free"), self._range_page,
+                                   arrow=True)
+        self._free_btn.clicked.connect(lambda: self.range_requested.emit("free"))
+        self._click_btn = RowButton(tr("range.mode_click"), self._range_page,
+                                    arrow=True)
+        self._click_btn.clicked.connect(lambda: self.range_requested.emit("click"))
 
         self._layout_home()
 
@@ -206,7 +214,8 @@ class MainView(QWidget):
     def retranslate(self):
         self._dpi_link.setText(tr("home.dpi_hide" if self._dpi_open else "home.dpi_show"))
         self._start_btn.setText(tr("home.start"))
-        self._enter_btn.setText(tr("range.enter"))
+        self._free_btn.setText(tr("range.mode_free"))
+        self._click_btn.setText(tr("range.mode_click"))
         self._layout_home()
         self.update()
 
@@ -242,8 +251,10 @@ class MainView(QWidget):
         place(self._start_btn, m["x0"], m["btn_y"], BTN_W, INPUT_H)
         if hasattr(self, "_range_page"):
             self._range_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
-            self._enter_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN_Y - oy),
-                                        BTN_W, INPUT_H)
+            self._free_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN_Y - oy),
+                                       RANGE_BTN_W, INPUT_H)
+            self._click_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN2_Y - oy),
+                                        RANGE_BTN_W, INPUT_H)
         self._sync_home_state()
 
     def _toggle_dpi(self):
@@ -841,7 +852,7 @@ class MainView(QWidget):
                          value)
 
     def _paint_range(self, painter, area):
-        """靶场入口页：标题与说明自绘，进入按钮由 _range_page 容器承载。"""
+        """靶场页：标题、说明与模式简介自绘，两个模式按钮由 _range_page 容器承载。"""
         x0 = RAIL_W + PAGE_PAD
 
         painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
@@ -850,9 +861,14 @@ class MainView(QWidget):
 
         painter.setFont(ui_font(12))
         painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QRectF(x0, DESC_Y, 560, 48),
+        painter.drawText(QRectF(x0, DESC_Y, 560, 40),
                          Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
                          | Qt.AlignmentFlag.AlignTop, tr("range.subtitle"))
+
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_FAINT))
+        painter.drawText(QPointF(x0, RANGE_DESC1_Y), tr("range.mode_free_desc"))
+        painter.drawText(QPointF(x0, RANGE_DESC2_Y), tr("range.mode_click_desc"))
 
         if self._notice_key:
             key = self._notice_key
@@ -862,9 +878,8 @@ class MainView(QWidget):
             color = QColor(theme.TEXT_FAINT)
             sens, _dpi = settings.load_calibration_start()
             text = tr("range.sens_hint", sens=_format_sens(sens))
-        painter.setFont(ui_font(11))
         painter.setPen(color)
-        painter.drawText(QPointF(x0, RANGE_BTN_Y + INPUT_H + 28), text)
+        painter.drawText(QPointF(x0, RANGE_HINT_Y), text)
 
     def _paint_pending(self, painter, area, page):
         """记录与换算两个导航页的占位内容，接入对应功能后逐个替换。"""

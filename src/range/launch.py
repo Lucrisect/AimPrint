@@ -81,18 +81,29 @@ def main(argv=None):
                         help="弹速 m/s，默认 120")
     parser.add_argument("--fov", type=float, default=None,
                         help="水平视场角，默认 90")
+    parser.add_argument("--mode", choices=("free", "click"), default="free",
+                        help="模式：free 自由训练 / click 点小球，默认 free")
+    parser.add_argument("--lang", choices=("zh_CN", "en_US"), default="zh_CN",
+                        help="界面语言，默认 zh_CN")
+    parser.add_argument("--balls", type=int, default=None,
+                        help="点小球初始数量档位（15 / 35 / 50），默认 35")
     args = parser.parse_args(argv)
 
     configure_prc(windowed=args.windowed)
 
     # PRC 生效后再导入 ShowBase 子类
-    from src.range.app import DEFAULT_BULLET_SPEED, DEFAULT_FOV, RangeApp
+    from src.range.app import (DEFAULT_BULLET_SPEED, DEFAULT_FOV,
+                               RangeApp)
+    from src.range.clicker import DEFAULT_CLICK_COUNT
 
     app = RangeApp(
         sens=args.sens,
         bullet_speed=args.bullet_speed if args.bullet_speed is not None else DEFAULT_BULLET_SPEED,
         lock_mouse=True,
         fov=args.fov if args.fov is not None else DEFAULT_FOV,
+        mode=args.mode,
+        lang=args.lang,
+        click_count=args.balls if args.balls is not None else DEFAULT_CLICK_COUNT,
     )
     try:
         app.run()
