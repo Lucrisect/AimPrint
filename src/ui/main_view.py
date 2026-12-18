@@ -21,10 +21,12 @@ from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
                            QTextDocument)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
+from src.calib import games
 from src.core import announcement, calib_store, record_store, settings
 from src.core.i18n import get_language, tr
 from src.ui import theme
-from src.ui.widgets import LinkButton, RowButton, SegmentedControl, ui_font
+from src.ui.widgets import (DropdownSelect, LinkButton, RowButton,
+                            SegmentedControl, ui_font)
 
 RAIL_W = 76
 STEP = 0.016
@@ -49,17 +51,22 @@ LEFT_COL_W = 470
 COL_GAP = 40
 TITLE_Y = 176
 DESC_Y = 190
-LABEL_Y = 246
-SENS_TOP = 258
+# 分类 → 项目：分类条、项目卡。标定入口的第一层是「分类 01 · 一次定位」，
+# 现有的灵敏度标定就是这一层里的第一个项目
+CATEGORY_Y = 228
+CARD_TOP = 240
+ITEM_Y = 266
+LABEL_Y = 296
+SENS_TOP = 306
 INPUT_H = 46
 SENS_W = 220
-DPI_TOGGLE_Y = 308
-DPI_LABEL_Y = 362
-DPI_TOP = 372
+DPI_TOGGLE_Y = 356
+DPI_LABEL_Y = 394
+DPI_TOP = 404
 DPI_W = 160
 BTN_W = 200
-BTN_CLOSED_Y = 350
-BTN_OPEN_Y = 438
+BTN_CLOSED_Y = 402
+BTN_OPEN_Y = 466
 RANGE_BTN_Y = 252
 RANGE_BTN2_Y = 350
 RANGE_BTN_W = 360
@@ -76,7 +83,7 @@ RECORDS_PITCH = RECORDS_CARD_H + RECORDS_CARD_GAP
 RECORDS_BOTTOM_PAD = 34
 PANEL_TOP = 146
 PANEL_H = 316
-RECENT_Y = 540
+RECENT_Y = 560
 # 首页公告板：右侧整列，内部可滚动
 BOARD_PAD = 24
 BOARD_HEAD_H = 60
@@ -254,6 +261,17 @@ class MainView(QWidget):
 
         sens, dpi = settings.load_calibration_start()
         self._dpi_open = dpi is not None
+        # 分类：按游戏口径分（CS2 / VALORANT / APEX / OVERWATCH 2），默认沿用上次选的
+        self._game = games.by_key(settings.load_calibration_game())
+        # 上次存的起点可能是别的分类留下的（比如 PUBG 的 50 拿到 CS2 上），
+        # 不在当前分类的滑杆区间里就退回该游戏的出厂默认值
+        if sens is None or not (self._game.low <= sens <= self._game.high):
+            sens = self._game.default
+        self._game_select = DropdownSelect(
+            self._home, self._game_items(),
+            index=[game.key for game in games.GAMES].index(self._game.key),
+            width=190, height=28)
+        self._game_select.changed.connect(self._set_game)
 
         self._sens_edit = self._make_edit("2.00")
         self._sens_edit.setText(_format_sens(sens))
@@ -339,6 +357,8 @@ class MainView(QWidget):
             "panel_w": max(260, right - panel_x),
             "btn_y": btn_y,
             "hint_y": btn_y + INPUT_H + 28,
+            # 项目卡把整组控件框住：底边压在按钮下面 20px
+            "card_h": btn_y + INPUT_H + 20 - CARD_TOP,
         }
 
     def _layout_home(self):
@@ -353,6 +373,7 @@ class MainView(QWidget):
             widget.setGeometry(int(x - ox), int(y - oy), int(width), int(height))
 
         place(self._sens_edit, m["x0"], SENS_TOP, SENS_W, INPUT_H)
+        place(self._game_select, m["x0"] + 44, CATEGORY_Y - 21, 190, 28)
         self._dpi_link.move(int(m["x0"] - ox), int(DPI_TOGGLE_Y - oy))
         place(self._dpi_edit, m["x0"], DPI_TOP, DPI_W, INPUT_H)
         place(self._start_btn, m["x0"], m["btn_y"], BTN_W, INPUT_H)
@@ -384,6 +405,35 @@ class MainView(QWidget):
         self._set_field_error(self._dpi_edit, False)
         self.update()
 
+    # ---------- 分类（游戏口径） ----------
+
+    def _game_items(self):
+        return [(game.key, game.name) for game in games.GAMES]
+
+    def _set_game(self, key):
+        """切分类：起点灵敏度换成该游戏的默认值，提示行清空。"""
+        game = games.by_key(key)
+        self._game_select.set_key(game.key)
+        if game.key == self._game.key:
+            return
+        self._game = game
+        self._sens_edit.setText(_format_sens(game.default))
+        self._notice_key = None
+        self._set_field_error(self._sens_edit, False)
+        dpi = None
+        text = self._dpi_edit.text().strip() if self._dpi_open else ""
+        if text:
+            try:
+                dpi = float(text)
+            except ValueError:
+                dpi = None
+        try:
+            settings.save_calibration_start(game.default, dpi, game.key)
+        except OSError as error:
+            # 配置写不进去不影响本次切换，只是下次启动不记得这个分类
+            print(f"[main] 保存标定分类失败：{error}")
+        self.update()
+
     @staticmethod
     def _set_field_error(edit, error):
         error = bool(error)
@@ -399,12 +449,24 @@ class MainView(QWidget):
         self._notice_key = key
         self.update()
 
+    def _live_counts(self):
+        """按当前分类的口径把输入框里的灵敏度换算成 counts/360；非法值返回 None。"""
+        try:
+            sens = float(self._sens_edit.text().strip())
+        except ValueError:
+            return None
+        if not math.isfinite(sens) or sens <= 0:
+            return None
+        return self._game.counts_per_360(sens)
+
     def _submit(self):
         try:
             sens = float(self._sens_edit.text().strip())
         except ValueError:
             sens = None
-        sens_ok = sens is not None and math.isfinite(sens) and sens > 0
+        # 各游戏的灵敏度取值范围不同：越界按「灵敏度非法」处理，不做静默钳制
+        sens_ok = (sens is not None and math.isfinite(sens) and sens > 0
+                   and self._game.low <= sens <= self._game.high)
 
         dpi_text = self._dpi_edit.text().strip() if self._dpi_open else ""
         dpi = None
@@ -428,7 +490,7 @@ class MainView(QWidget):
             self.update()
             return
 
-        settings.save_calibration_start(sens, dpi)
+        settings.save_calibration_start(sens, dpi, self._game.key)
         self._notice_key = "home.calib_starting"
         self.update()
         self.calibration_requested.emit(sens, dpi)
@@ -484,7 +546,7 @@ class MainView(QWidget):
                 self._dpi_link.setText(tr("home.dpi_hide"))
                 self._layout_home()
         try:
-            settings.save_calibration_start(sens, dpi)
+            settings.save_calibration_start(sens, dpi, self._game.key)
         except OSError as error:
             # 输入框仍已回填；配置写入失败只记录，不影响本次界面刷新
             print(f"[main] 保存标定起点失败：{error}")
@@ -1079,14 +1141,39 @@ class MainView(QWidget):
                          Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
                          | Qt.AlignmentFlag.AlignTop, tr("home.subtitle"))
 
+        # 分类条：一行「分类」标签 + 一个下拉，全部类目竖着列在下拉里
+        painter.setFont(ui_font(10, QFont.Weight.DemiBold, 1.6))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(x0, CATEGORY_Y - 3), tr("home.category"))
+
+        # 项目卡：整张卡是一个项目，选中态用左侧一道强调条表示
+        card = QRectF(x0 - 16, CARD_TOP, LEFT_COL_W + 16, m["card_h"])
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.setBrush(QColor(255, 255, 255, 6))
+        painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(theme.ACCENT_HI))
+        painter.drawRoundedRect(
+            QRectF(card.left() + 1.0, ITEM_Y - 16.0, 2.0, 20.0), 1.0, 1.0)
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 0.4))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, ITEM_Y),
+                         f"{tr('home.category_1')} · {tr('home.item_sens')}")
+        painter.setFont(ui_font(10))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(x0 + 150, ITEM_Y), tr("home.current"))
+
         painter.setFont(ui_font(12, QFont.Weight.DemiBold))
         painter.setPen(QColor(theme.TEXT))
         painter.drawText(QPointF(x0, LABEL_Y), tr("home.start_label"))
 
         painter.setFont(ui_font(11))
         painter.setPen(QColor(theme.TEXT_FAINT))
-        painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28),
-                         tr("home.start_hint"))
+        note = self._game.note
+        counts = self._live_counts()
+        if counts:
+            note = f"{note} · {counts:.0f} counts/360"
+        painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28), note)
 
         if self._dpi_open:
             painter.setFont(ui_font(12, QFont.Weight.DemiBold))

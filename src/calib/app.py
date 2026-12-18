@@ -1,4 +1,4 @@
-"""
+﻿"""
 app
 标定引导独立程序（Panda3D，不依赖 Qt）：全屏第一人称方格场景，
 锁定鼠标按当前灵敏度转视角，跟随引导在左右两球之间甩动并停住，
@@ -14,6 +14,7 @@ import time
 from panda3d.core import Filename, Vec3, WindowProperties
 from direct.showbase.ShowBase import ShowBase
 
+from src.calib.games import by_key
 from src.calib.hud import CalibHud
 from src.calib.render import CalibRenderer
 from src.calib.scene import CalibScene
@@ -46,12 +47,15 @@ def _load_font(loader, filename):
 
 class CalibApp(ShowBase):
     def __init__(self, sens=None, dpi=None, lang="zh_CN",
-                 lock_mouse=True, fov=DEFAULT_FOV, preset=None):
+                 lock_mouse=True, fov=DEFAULT_FOV, preset=None, game=None):
         super().__init__()
         self.disableMouse()
 
         self.sens = float(sens) if (sens is not None and sens > 0) else DEFAULT_SENS
         self.dpi = float(dpi) if (dpi is not None and dpi > 0) else None
+        # 分类口径：主界面选的是哪个游戏，视角换算就按它的 yaw 走
+        self.game = by_key(game)
+        self.yaw = self.game.yaw
         self._lang = lang
         self._lock_enabled = bool(lock_mouse)
         self._t0 = time.perf_counter()
@@ -78,10 +82,11 @@ class CalibApp(ShowBase):
         self.viewmodel = ViewModel(self.camera, self.loader)
         self.renderer = CalibRenderer(self, self.viewmodel)
         self.session = CalibrationSession(self.sens, self.dpi,
-                                          preset=self.preset)
+                                          preset=self.preset, yaw=self.yaw)
         self.hud = CalibHud(self, self._font_label, self._font_mono,
                             self._font_ui, self._lang,
-                            self.sens, self.dpi, self.session.total_rounds)
+                            self.sens, self.dpi, self.session.total_rounds,
+                            yaw=self.yaw)
 
         self.accept("escape", self._on_escape)
         self.accept("enter", self._on_enter)
@@ -100,7 +105,8 @@ class CalibApp(ShowBase):
         """准备首页：鼠标保持可见，先摆好第一轮的两个球作为背景。"""
         self._apply_camera()
         plan = self.session.plan_for(0)
-        self.scene.place_round(plan.direction, plan.angle)
+        self.scene.place_round(plan.direction, plan.angle, plan.distance,
+                          plan.height)
         self.hud.show_setup(self.preset)
 
     def _start_session(self):
@@ -111,7 +117,8 @@ class CalibApp(ShowBase):
         self._pitch = 0.0
         self._apply_camera()
         plan = self.session.start(now, 0.0, 0.0)
-        self.scene.place_round(plan.direction, plan.angle)
+        self.scene.place_round(plan.direction, plan.angle, plan.distance,
+                          plan.height)
         self.hud.start_round(plan, 0, self.session.total_rounds,
                              self.session.sens)
         if self._lock_enabled:
@@ -295,7 +302,7 @@ class CalibApp(ShowBase):
         accepting = self.session.accepts_input
         if accepting and (dx != 0.0 or dy != 0.0):
             # 用当前生效的灵敏度换算视角：每组结束后可能已被调整
-            step = self.session.sens * M_YAW
+            step = self.session.sens * self.session.yaw
             self._heading -= dx * step
             self._pitch -= dy * step
             self._pitch = max(-PITCH_LIMIT, min(PITCH_LIMIT, self._pitch))
@@ -314,7 +321,8 @@ class CalibApp(ShowBase):
             self._pitch = 0.0
             self._apply_camera()
             plan = self.session.plan
-            self.scene.place_round(plan.direction, plan.angle)
+            self.scene.place_round(plan.direction, plan.angle, plan.distance,
+                          plan.height)
             self.hud.start_round(plan, self.session.round_index,
                                  self.session.total_rounds, self.session.sens)
         elif event == "round_end":
@@ -338,7 +346,7 @@ class CalibApp(ShowBase):
             self.hud.set_hover(self.hud.hit_button(mx, mz))
 
         live = self.session.live_error(self._heading, self._pitch)
-        hot = bool(live is not None and live[2] <= BALL_ANGLE_RADIUS)
+        hot = bool(live is not None and live[2] <= self.session.ball_angle_radius)
         self.scene.set_hot(hot)
         self.hud.set_crosshair_hot(hot)
 

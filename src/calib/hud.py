@@ -186,7 +186,7 @@ def _text_width(content, font, scale):
 
 class CalibHud:
     def __init__(self, base, label_font, mono_font, ui_font, lang,
-                 sens, dpi, total_rounds):
+                 sens, dpi, total_rounds, yaw=M_YAW):
         self._base = base
         self._lang = lang
         self._label_font = label_font
@@ -194,6 +194,7 @@ class CalibHud:
         self._ui_font = ui_font or label_font
         self._sens = float(sens)
         self._dpi = dpi
+        self._yaw = float(yaw) if yaw and yaw > 0 else M_YAW
         self._total = int(total_rounds)
         self._white = _white_texture()
         self._dot_tex = _dot_texture()
@@ -251,7 +252,7 @@ class CalibHud:
             (tr_text(lang, "label_sens"), f"{self._sens:.2f}"),
             (tr_text(lang, "label_dpi"), f"{float(dpi):.0f}" if dpi else "—"),
             (tr_text(lang, "label_counts"),
-             f"{360.0 / (self._sens * M_YAW):.0f}"),
+             f"{360.0 / (self._sens * self._yaw):.0f}"),
             (tr_text(lang, "label_round"), f"01 / {self._total:02d}"),
         )
         self._value_x = left + 250.0 * PX
@@ -448,7 +449,7 @@ class CalibHud:
         if self._sens_node is not None:
             self._sens_node.setText(f"{self._sens:.2f}")
         if self._counts_node is not None:
-            self._counts_node.setText(f"{360.0 / (self._sens * M_YAW):.0f}")
+            self._counts_node.setText(f"{360.0 / (self._sens * self._yaw):.0f}")
 
     def start_round(self, plan, round_index, total_rounds, sens=None):
         if sens is not None:

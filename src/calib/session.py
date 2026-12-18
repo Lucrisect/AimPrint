@@ -1,4 +1,4 @@
-"""
+﻿"""
 session
 标定引导的测量状态机（纯 Python，不依赖 Panda3D）：
 12 轮分 4 组、每组 3 轮左右交替跟转。每组结束按组内中位数判断当前灵敏度
@@ -18,14 +18,28 @@ TOTAL_ROUNDS = 12
 # 每组轮数：一组测出结论，下一组用调整后的值验证
 BLOCK_SIZE = 3
 DROP_ROUNDS = 2
-# 每组三个角度覆盖近中远；12 轮里每个角度左右各出现一次（方向按奇偶交替）
-ROUND_ANGLES = (24.0, 20.0, 30.0,
-                24.0, 20.0, 30.0,
-                34.0, 32.0, 26.0,
-                34.0, 32.0, 26.0)
+# 目标只落在正面那面墙上：水平偏转角在 14°~58° 之间左右轮换（都在脸颊两侧的
+# 正前方视野里），高度再上下错开，于是这一面上的左右、高低都被走到，但不用转身。
+ROUND_ANGLES = (26.0, 38.0, 16.0,
+                36.0, 30.0, 20.0,
+                40.0, 24.0, 18.0,
+                34.0, 28.0, 22.0)
+# 每轮目标球的高度偏移（米，相对视线高度）：上上下下都摆，屏幕上大小也跟着距离差
+ROUND_HEIGHTS = (-0.30, 0.55, -0.75,
+                 0.20, 0.85, -0.45,
+                 0.65, -0.15, 0.35,
+                 -0.60, 0.95, 0.05)
+# 每轮目标球的距离（米）：3.0~6.6 之间抖，屏幕上的大小差一半，远近都得瞄一次
+ROUND_DISTANCES = (5.0, 3.4, 6.2,
+                   4.2, 5.8, 3.0,
+                   6.6, 4.6, 5.2,
+                   3.8, 6.0, 4.8)
 
-# 目标小球角半径（度）：准星落进这个圆内算命中
+# 目标小球角半径（度）：5 米处准星落进这个圆内算命中
 BALL_ANGLE_RADIUS = 1.15
+# 球的标准摆位距离（米）。球按世界尺寸做，不放缩：摆远了屏幕上就小，
+# 于是命中角半径要按距离换算（见 CalibrationSession.ball_angle_radius）
+BALL_DIST = 5.0
 # 起始判定：累计鼠标位移超过这个 count 数认为动作已开始
 MIN_START_MOVE = 8.0
 MIN_TRACK_TIME = 0.06
@@ -75,10 +89,14 @@ def _verdict_for(ratio, tol=MATCH_TOL):
 
 @dataclass(frozen=True)
 class RoundPlan:
-    """第 index 轮的目标：direction=+1 向右，-1 向左；angle 为偏转角度（度）。"""
+    """第 index 轮的目标：direction=+1 向右，-1 向左；angle 为水平偏转角（度），
+    distance 为距离（米）、height 为相对视线的高度（米）——后两个只决定球摆在
+    正面那面墙上的哪个位置，不参与比分计算。"""
     index: int
     direction: int
     angle: float
+    distance: float = 5.0
+    height: float = 0.0
 
     @property
     def direction_name(self):
@@ -229,7 +247,7 @@ def _median(values):
 
 def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
               match_tol=MATCH_TOL, ci_limit=CI_LIMIT_PCT,
-              preset=DEFAULT_PRESET):
+              preset=DEFAULT_PRESET, yaw=M_YAW):
     """汇总全部轮次：最终建议值以最后一组的结论为准，离散度取后 10 次估算。"""
     blocks = list(blocks or [])
     valid = [r for r in results if r.valid and r.counts360 > 0.0]
@@ -256,7 +274,7 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
         ratio_median = _median([r.ratio for r in usable])
         verdict = _verdict_for(ratio_median, match_tol)
         verified = False
-        suggested_sens = _round_sens(360.0 / (counts_median * M_YAW))
+        suggested_sens = _round_sens(360.0 / (counts_median * yaw))
     else:
         ratio_median = 0.0
         verdict = "match"
@@ -265,7 +283,7 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
 
     # counts/360 与建议灵敏度保持同一口径，主界面上的等价换算才对得上
     if counts_median > 0.0 or last is not None:
-        counts360 = 360.0 / (suggested_sens * M_YAW)
+        counts360 = 360.0 / (suggested_sens * yaw)
     else:
         counts360 = 0.0
 
@@ -302,9 +320,11 @@ class CalibrationSession:
 
     def __init__(self, sens, dpi=None, total_rounds=TOTAL_ROUNDS,
                  angles=ROUND_ANGLES, block_size=BLOCK_SIZE,
-                 preset=DEFAULT_PRESET):
+                 preset=DEFAULT_PRESET, yaw=M_YAW):
         if sens is None or not math.isfinite(sens) or sens <= 0:
             raise ValueError("sens must be a positive number")
+        # 分类口径：每 1 点 sens、每 1 个计数转多少度。CS/Apex 0.022、Valorant 0.07…
+        self.yaw = float(yaw) if yaw and yaw > 0 else M_YAW
         self.start_sens = float(sens)
         self.sens = self.start_sens
         self.dpi = float(dpi) if dpi else None
@@ -368,9 +388,13 @@ class CalibrationSession:
         return (index + 1) % self.block_size == 0 or index + 1 >= self.total_rounds
 
     def plan_for(self, index):
-        angle = self.angles[index % len(self.angles)]
+        slot = index % len(self.angles)
+        angle = self.angles[slot]
         direction = 1 if index % 2 == 0 else -1
-        return RoundPlan(index=index, direction=direction, angle=float(angle))
+        distance = ROUND_DISTANCES[index % len(ROUND_DISTANCES)]
+        height = ROUND_HEIGHTS[index % len(ROUND_HEIGHTS)]
+        return RoundPlan(index=index, direction=direction, angle=float(angle),
+                         distance=float(distance), height=float(height))
 
     def start(self, now, heading=0.0, pitch=0.0):
         """开始标定，返回第一轮计划；heading/pitch 为本轮初始视角。"""
@@ -475,6 +499,17 @@ class CalibrationSession:
         vertical = pitch - self.round_start_pitch
         return error, vertical, math.hypot(error, vertical)
 
+    @property
+    def ball_angle_radius(self):
+        """本轮目标球的角半径（度）。
+
+        球的半径是世界尺寸、不随摆位距离放大，所以放在 3 米处看着大、6.6 米处看着小；
+        命中圈按同样的几何换算，才不会出现「准星压在球边上却不算命中」。
+        """
+        distance = self.plan.distance if self.plan is not None else BALL_DIST
+        world_radius = BALL_DIST * math.tan(math.radians(BALL_ANGLE_RADIUS))
+        return math.degrees(math.atan(world_radius / max(0.5, distance)))
+
     def _end_round(self, now, heading, pitch, reason):
         plan = self.plan
         sens = self.block_sens
@@ -499,7 +534,7 @@ class CalibrationSession:
             radial=radial,
             ratio=ratio,
             counts360=counts360,
-            inside=radial <= BALL_ANGLE_RADIUS,
+            inside=radial <= self.ball_angle_radius,
             valid=valid,
             duration=duration,
             reason=reason,
@@ -532,7 +567,7 @@ class CalibrationSession:
         counts360 = _median([r.counts360 for r in rounds])
         verdict = _verdict_for(ratio_median, self.match_tol)
         if counts360 > 0.0:
-            suggested = _round_sens(360.0 / (counts360 * M_YAW))
+            suggested = _round_sens(360.0 / (counts360 * self.yaw))
         else:
             suggested = _round_sens(self.block_sens)
         if verdict == "match":
@@ -563,5 +598,5 @@ class CalibrationSession:
                                  self.total_rounds, self.blocks,
                                  match_tol=self.match_tol,
                                  ci_limit=self.ci_limit,
-                                 preset=self.preset)
+                                 preset=self.preset, yaw=self.yaw)
         return self.summary

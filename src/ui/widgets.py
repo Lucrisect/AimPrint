@@ -8,7 +8,7 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QPointF, QRectF,
                             Qt, QVariantAnimation, Signal)
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QMenu, QWidget
 
 from src.ui import theme
 
@@ -439,3 +439,138 @@ class ToggleSwitch(QWidget):
         painter.setBrush(QColor(theme.TEXT if self._checked else theme.TEXT_DIM))
         painter.drawEllipse(QPointF(cx, rect.center().y()),
                             radius - margin, radius - margin)
+
+
+class DropdownSelect(QWidget):
+    """自绘下拉选择：正面只显示当前项，点开用 QMenu 把全部类目竖着列出来。
+
+    滚轮悬停即可上下换项（不用先点开），点开之后也能用上下键与回车。
+    条目是 (key, label) 二元组，key 回给调用方，label 只负责显示。
+    """
+
+    changed = Signal(str)
+
+    def __init__(self, parent=None, items=(), index=0, width=200, height=28,
+                 size=12):
+        super().__init__(parent)
+        self._items = list(items)
+        self._index = 0 if not self._items else max(0, min(index, len(self._items) - 1))
+        self._hover = False
+        self._font = ui_font(size, QFont.Weight.DemiBold, 0.6)
+        self.setFixedSize(width, height)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    # ---------- 数据 ----------
+
+    def items(self):
+        return list(self._items)
+
+    def current_key(self):
+        return self._items[self._index][0] if self._items else ""
+
+    def set_items(self, items):
+        """换一批条目（语言切换时只换 label；当前 key 尽量保留）。"""
+        key = self.current_key()
+        self._items = list(items)
+        self._index = 0
+        for order, (item_key, _label) in enumerate(self._items):
+            if item_key == key:
+                self._index = order
+                break
+        self.update()
+
+    def set_key(self, key, notify=False):
+        for order, (item_key, _label) in enumerate(self._items):
+            if item_key != key:
+                continue
+            if order == self._index:
+                return
+            self._index = order
+            self.update()
+            if notify:
+                self.changed.emit(key)
+            return
+
+    def set_index(self, index, notify=False):
+        if not self._items:
+            return
+        index = max(0, min(int(index), len(self._items) - 1))
+        if index == self._index:
+            return
+        self._index = index
+        self.update()
+        if notify:
+            self.changed.emit(self.current_key())
+
+    # ---------- 绘制与交互 ----------
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor(theme.EDGE_HI if not self._hover else theme.TEXT_DIM), 1))
+        painter.setBrush(QColor(255, 255, 255, 8 if self._hover else 6))
+        painter.drawRoundedRect(rect, 8, 8)
+
+        painter.setFont(self._font)
+        painter.setPen(QColor(theme.TEXT))
+        text_rect = rect.adjusted(12, 0, -24, 0)
+        label = self._items[self._index][1] if self._items else ""
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft
+                         | Qt.AlignmentFlag.AlignVCenter, label)
+
+        # 右侧的指示箭头：两条短线拼一个 v，和整体的线描风格一致
+        cx = rect.right() - 13.0
+        cy = rect.center().y()
+        painter.setPen(QPen(QColor(theme.TEXT_DIM), 1.4, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(cx - 3.5, cy - 1.6), QPointF(cx, cy + 1.8))
+        painter.drawLine(QPointF(cx + 3.5, cy - 1.6), QPointF(cx, cy + 1.8))
+        painter.end()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        """悬停滚轮直接换项：往下滚选下一项，到头就停住。"""
+        delta = event.angleDelta().y()
+        if delta:
+            self.set_index(self._index + (-1 if delta > 0 else 1), notify=True)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._open_menu()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _open_menu(self):
+        if not self._items:
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {theme.PANEL}; border: 1px solid {theme.EDGE};"
+            f" padding: 4px; }}"
+            f"QMenu::item {{ padding: 6px 18px; color: {theme.TEXT};"
+            f" font-size: 12px; }}"
+            f"QMenu::item:selected {{ background: {theme.ACCENT}; color: #0b0c0e; }}")
+        for order, (_key, label) in enumerate(self._items):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(order == self._index)
+            action.triggered.connect(
+                lambda _checked=False, index=order: self.set_index(index, notify=True))
+        menu.exec(self.mapToGlobal(QPointF(0, self.height() + 4).toPoint()))

@@ -12,7 +12,7 @@ import math
 import sys
 
 from src.calib.session import DEFAULT_PRESET, PRESETS
-from src.core import paths
+from src.core import paths, settings
 
 
 PRESET_KEY = "preset"
@@ -139,6 +139,9 @@ def main(argv=None):
                         help="DPI（可选，用于换算 cm/360 与建议 DPI）")
     parser.add_argument("--lang", choices=("zh_CN", "en_US"), default="zh_CN",
                         help="界面语言")
+    parser.add_argument("--game", default=None,
+                        help="标定分类（cs2 / valorant / apex / overwatch），"
+                             "默认读取主界面选的那个")
     args = parser.parse_args(argv)
 
     sens, dpi = load_start_values()
@@ -152,8 +155,9 @@ def main(argv=None):
     configure_prc(windowed=args.windowed)
 
     from src.calib.app import CalibApp
+    game = args.game or settings.load_calibration_game()
     app = CalibApp(sens=sens, dpi=dpi, lang=args.lang,
-                   lock_mouse=True, preset=load_preset())
+                   lock_mouse=True, preset=load_preset(), game=game)
     try:
         app.run()
     except SystemExit:
