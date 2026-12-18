@@ -38,6 +38,8 @@ S_SUB = 0.026
 S_PROMPT = 0.042
 S_HINT = 0.030
 S_ARROW = 0.060
+S_TRIPLET_TIME = 0.088
+S_TRIPLET_STATS = 0.030
 S_SUM_KICKER = 0.030
 S_SUM_TITLE = 0.060
 S_SUM_VERDICT = 0.072
@@ -303,6 +305,19 @@ class CalibHud:
         self._prompt_sub = self._text("", 0.0, y(804), S_SUB, DIM,
                                       self._ui_font, TextNode.ACenter, may_change=True)
 
+        # ---------- 小球训练场：上方居中的倒计时与命中统计 ----------
+        self._triplet_time = self._text("", 0.0, y(96), S_TRIPLET_TIME, BONE,
+                                        mono_font, TextNode.ACenter,
+                                        may_change=True)
+        self._triplet_stats = self._text("", 0.0, y(146), S_TRIPLET_STATS, DIM,
+                                         self._ui_font, TextNode.ACenter,
+                                         may_change=True)
+        self._triplet_time.hide()
+        self._triplet_stats.hide()
+        self._triplet_seconds = None
+        self._triplet_hits = None
+        self._triplet_shots = None
+
         # ---------- 引导箭头：由外部每帧更新屏幕位置 ----------
         self._arrow = self._text(">>>", 0.0, 0.0, S_ARROW, ACCENT, label_font,
                                  TextNode.ACenter, may_change=True)
@@ -538,6 +553,42 @@ class CalibHud:
         self._arrow.setColor(ACCENT[0], ACCENT[1], ACCENT[2], alpha)
         drift = 4.0 * PX * (wave - 0.5) * direction
         self._arrow.setPos(screen_x + drift, 0.0)
+
+    # ---------- 小球训练场 ----------
+
+    def start_triplet(self, duration):
+        """标定跟转结束：切到三球训练场的状态字、提示与倒计时。"""
+        self._show_arrow(False)
+        self._prompt_main.show()
+        self._prompt_sub.show()
+        self._set_status("triplet")
+        self._target_text.setText(tr_text(self._lang, "triplet_target"))
+        self._set_prompt(tr_text(self._lang, "triplet_prompt"),
+                         tr_text(self._lang, "triplet_sub"))
+        self._triplet_seconds = None
+        self._triplet_hits = None
+        self._triplet_shots = None
+        self._triplet_time.show()
+        self._triplet_stats.show()
+        self.update_triplet(float(duration), 0, 0)
+
+    def update_triplet(self, seconds_left, hits, shots):
+        """刷新倒计时与命中统计；数值没变就不重复改文本。"""
+        seconds = max(0, int(math.ceil(seconds_left)))
+        if seconds != self._triplet_seconds:
+            self._triplet_seconds = seconds
+            self._triplet_time.setText(
+                tr_text(self._lang, "triplet_time", sec=f"{seconds:02d}"))
+            self._triplet_time.setColor(*(ACCENT if seconds <= 10 else BONE))
+        if (hits, shots) != (self._triplet_hits, self._triplet_shots):
+            self._triplet_hits = hits
+            self._triplet_shots = shots
+            self._triplet_stats.setText(
+                tr_text(self._lang, "triplet_stats", hits=hits, shots=shots))
+
+    def hide_triplet(self):
+        self._triplet_time.hide()
+        self._triplet_stats.hide()
 
     # ---------- 准备首页：判定档位 ----------
 
@@ -793,6 +844,7 @@ class CalibHud:
 
     def show_summary(self, summary):
         self._show_arrow(False)
+        self.hide_triplet()
         self._prompt_main.hide()
         self._prompt_sub.hide()
         self._set_status("done")

@@ -1,8 +1,9 @@
 """
 app
 标定引导独立程序（Panda3D，不依赖 Qt）：全屏第一人称方格场景，
-锁定鼠标按当前灵敏度转视角，跟随引导在左右两球之间甩动并停住，
-12 轮后给出偏差方向、建议灵敏度/DPI 与离散度。
+锁定鼠标按当前灵敏度转视角，跟随引导在左右两球之间甩动并停住；
+12 轮跟转结束后进入 60 秒三球训练场，之后给出偏差方向、
+建议灵敏度/DPI 与离散度。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -16,10 +17,12 @@ from direct.showbase.ShowBase import ShowBase
 
 from src.calib.hud import CalibHud
 from src.calib.render import CalibRenderer
-from src.calib.scene import CalibScene
 from src.calib.session import (BALL_ANGLE_RADIUS, DEFAULT_PRESET, M_YAW,
                                PRESETS, CalibrationSession)
+from src.calib.triplet import (TRIPLET_COUNT, TRIPLET_DURATION,
+                               TripletSession)
 from src.core import calib_store, record_store
+from src.range.click_scene import ClickScene, click_ball_position
 from src.range.scene import CAMERA_POS, ViewModel
 
 DEFAULT_SENS = 2.0
@@ -27,6 +30,17 @@ DEFAULT_FOV = 90.0
 MOUSE_DELTA_CLAMP = 600
 PITCH_LIMIT = 25.0
 SUCCESS_HOLD = 1.0
+# 三球训练场的子弹速度：与训练场一致，弹道能看清飞行时间
+BULLET_SPEED = 120.0
+
+
+def _tracer_start(origin, forward, right, up):
+    """弹道起点：从视线右下方一点出发，与训练场的口径一致。"""
+    return Vec3(
+        origin[0] + forward[0] * 1.2 + right[0] * 0.07 - up[0] * 0.05,
+        origin[1] + forward[1] * 1.2 + right[1] * 0.07 - up[1] * 0.05,
+        origin[2] + forward[2] * 1.2 + right[2] * 0.07 - up[2] * 0.05,
+    )
 
 
 def _load_font(loader, filename):
@@ -62,10 +76,13 @@ class CalibApp(ShowBase):
         self._skip_mouse = 0
         self._resolved = False
         self._finish_at = None
+        # 三球训练场：会话、延后出现的命中爆闪
+        self.triplet = None
+        self._pending_bursts = []
         # 汇总页出现即记一条标定记录（applied=False）；点“设为标定值”后原位改成 True
         self._summary_recorded = False
         self._summary_record_id = None
-        # 先停在准备首页选择判定档位，点“开始标定”后才锁定鼠标进入第一轮
+        # setup（选档位）→ run（12 轮跟转）→ triplet（60 秒三球）→ summary
         self._stage = "setup"
         self.preset = preset if preset in PRESETS else DEFAULT_PRESET
 
@@ -74,7 +91,8 @@ class CalibApp(ShowBase):
         if self._lang == "zh_CN" and not self._cjk_ok:
             self._lang = "en_US"
 
-        self.scene = CalibScene(self.render, self.loader)
+        # 标定阶段要保留起始球与目标球，三球训练场复用同一场景的额外小球
+        self.scene = ClickScene(self.render, self.loader, guide_balls=True)
         self.viewmodel = ViewModel(self.camera, self.loader)
         self.renderer = CalibRenderer(self, self.viewmodel)
         self.session = CalibrationSession(self.sens, self.dpi,
@@ -185,7 +203,7 @@ class CalibApp(ShowBase):
         active = (bool(props.getOpen()) and bool(props.getForeground())
                   and not bool(props.getMinimized()))
         if (active and self._lock_enabled and not self._locked
-                and self._stage != "setup" and self.session.state != "done"):
+                and self._stage in ("run", "triplet")):
             self._lock_mouse()
         elif not active and self._locked:
             self.release_mouse()
@@ -232,7 +250,10 @@ class CalibApp(ShowBase):
             elif hit in PRESETS:
                 self._choose_preset(hit)
             return
-        if self.session.state != "done" or self._finish_at is not None:
+        if self._stage == "triplet":
+            self._triplet_shoot()
+            return
+        if self._stage != "summary" or self._finish_at is not None:
             return
         x, z = self._mouse_pos()
         kind = self.hud.hit_button(x, z)
@@ -244,11 +265,11 @@ class CalibApp(ShowBase):
     def _on_enter(self):
         if self._stage == "setup":
             self._begin_calibration()
-        elif self.session.state == "done" and self.hud.has_button("apply"):
+        elif self._stage == "summary" and self.hud.has_button("apply"):
             self._apply_and_quit()
 
     def _on_right_click(self):
-        if self.session.state == "done":
+        if self._stage == "summary":
             self._quit()
 
     def _on_escape(self):
@@ -257,7 +278,7 @@ class CalibApp(ShowBase):
 
     def _apply_and_quit(self):
         """汇总页确认：把建议值写为标定值，显示成功约 1 秒后退出。"""
-        if (self.session.state != "done" or self._resolved
+        if (self._stage != "summary" or self._resolved
                 or self._finish_at is not None):
             return
         if not self._save_result(self.session.summary):
@@ -271,6 +292,82 @@ class CalibApp(ShowBase):
         self._lock_enabled = False
         self.release_mouse()
         self.userExit()
+
+    # ---------- 小球训练场 ----------
+
+    def _enter_triplet(self, now):
+        """12 轮跟转结束：留在场景里打 60 秒三球训练，结束后再看汇总。"""
+        self._stage = "triplet"
+        self._heading = 0.0
+        self._pitch = 0.0
+        self._apply_camera()
+        self.scene.set_guide_visible(False)
+        self.scene.ensure_ball_count(TRIPLET_COUNT)
+        self.triplet = TripletSession(self.session.sens, TRIPLET_DURATION)
+        balls = self.triplet.start(now, self._heading, self._pitch)
+        self.scene.place_balls([(ball.yaw, ball.pitch) for ball in balls])
+        self.scene.set_balls_hot([])
+        self.hud.start_triplet(self.triplet.duration)
+        if self._lock_enabled:
+            self._lock_mouse()
+
+    def _triplet_shoot(self):
+        """三球训练场左键开枪：结算命中，命中的槽位立刻补一颗新球。"""
+        session = self.triplet
+        if self._stage != "triplet" or session is None:
+            return
+        if self._lock_enabled and not self._locked:
+            return
+        now = self._now()
+        event = session.shoot(now, self._heading, self._pitch)
+        if event is None:
+            return
+        if event == "done":
+            self._enter_summary(now)
+            return
+        hit = event == "hit"
+
+        # 与训练场一致的相机射线：命中指向被击破的球，脱靶指向房间墙壁
+        matrix = self.camera.getMat(self.render)
+        forward = Vec3(matrix.xformVec(Vec3(0.0, 1.0, 0.0)))
+        right = Vec3(matrix.xformVec(Vec3(1.0, 0.0, 0.0)))
+        up = Vec3(matrix.xformVec(Vec3(0.0, 0.0, 1.0)))
+        forward.normalize()
+        right.normalize()
+        up.normalize()
+        origin = CAMERA_POS
+        if hit and session.last_hit is not None:
+            target = session.last_hit
+            end = click_ball_position(target.yaw, target.pitch)
+            fresh = session.balls[target.slot]
+            self.scene.place_ball(target.slot, fresh.yaw, fresh.pitch)
+        else:
+            end = self.scene.ray_end(origin, forward)
+        distance = (end - origin).length()
+        duration = max(distance / BULLET_SPEED, 0.001)
+        start = _tracer_start(origin, forward, right, up)
+        # 场景与枪模的动画时间都相对 _t0，特效时间戳也换算过去
+        t = now - self._t0
+        self.scene.spawn_tracer(start, end, t, duration)
+        self.viewmodel.fire(t)
+        if hit:
+            # 爆闪按弹道飞行时间延后出现，与训练场的命中节奏一致
+            self._pending_bursts.append((now + duration, Vec3(end)))
+
+    def _enter_summary(self, now):
+        """60 秒到点：释放鼠标，展示标定汇总与原有的两个选项。"""
+        self._stage = "summary"
+        self.release_mouse()
+        self.scene.hide_balls()
+        self.scene.set_balls_hot([])
+        self.scene.set_hot(False)
+        self.hud.set_crosshair_hot(False)
+        self.hud.hide_triplet()
+        self.hud.show_summary(self.session.summary)
+        # 不设置也先记下来，点“设为标定值”后再把这条改成已应用
+        if not self._summary_recorded:
+            self._summary_recorded = True
+            self._record_summary(False)
 
     # ---------- 投影 ----------
 
@@ -287,12 +384,11 @@ class CalibApp(ShowBase):
 
     def _tick(self, task):
         if (self._lock_enabled and not self._locked
-                and self._stage != "setup"
-                and self.session.state != "done"
+                and self._stage in ("run", "triplet")
                 and self.win.getProperties().getForeground()):
             self._lock_mouse()
         dx, dy = self._poll_mouse()
-        accepting = self.session.accepts_input
+        accepting = self.session.accepts_input or self._stage == "triplet"
         if accepting and (dx != 0.0 or dy != 0.0):
             # 用当前生效的灵敏度换算视角：每组结束后可能已被调整
             step = self.session.sens * M_YAW
@@ -321,26 +417,42 @@ class CalibApp(ShowBase):
             self.scene.flash(now - self._t0)
             self.hud.show_feedback(self.session)
         elif event == "done":
-            # 汇总页释放鼠标，交给用户用光标点击按钮；确认/退出后退出
-            self.release_mouse()
-            self.hud.show_summary(self.session.summary)
-            self.scene.set_hot(False)
-            self.hud.set_crosshair_hot(False)
-            # 不设置也先记下来，点“设为标定值”后再把这条改成已应用
-            if not self._summary_recorded:
-                self._summary_recorded = True
-                self._record_summary(False)
+            # 跟转结束先进三球训练场，60 秒后再回到汇总页
+            self._enter_triplet(now)
+
+        # 三球训练场计时：到点收尾进汇总；进行中刷新倒计时与命中统计
+        if self._stage == "triplet" and self.triplet is not None:
+            if self.triplet.tick(now) == "done":
+                self._enter_summary(now)
+            else:
+                self.hud.update_triplet(self.triplet.time_left(now),
+                                        self.triplet.hits, self.triplet.shots)
 
         if self.session.state == "tracking":
             self.hud.set_tracking()
-        if self.session.state == "done" and self._finish_at is None:
+        if self._stage == "summary" and self._finish_at is None:
             mx, mz = self._mouse_pos()
             self.hud.set_hover(self.hud.hit_button(mx, mz))
 
-        live = self.session.live_error(self._heading, self._pitch)
-        hot = bool(live is not None and live[2] <= BALL_ANGLE_RADIUS)
+        if self._stage == "triplet" and self.triplet is not None:
+            flags = self.triplet.hot_flags(self._heading, self._pitch)
+            self.scene.set_balls_hot(flags)
+            hot = any(flags)
+        else:
+            live = self.session.live_error(self._heading, self._pitch)
+            hot = bool(live is not None and live[2] <= BALL_ANGLE_RADIUS)
         self.scene.set_hot(hot)
         self.hud.set_crosshair_hot(hot)
+
+        # 命中爆闪按弹道飞行时间延后出现
+        if self._pending_bursts:
+            remaining = []
+            for when, pos in self._pending_bursts:
+                if now >= when:
+                    self.scene.spawn_burst(pos, now - self._t0)
+                else:
+                    remaining.append((when, pos))
+            self._pending_bursts = remaining
 
         t = now - self._t0
         if self._stage == "setup":
