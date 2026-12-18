@@ -1,7 +1,8 @@
 """
 main_view
 主界面：左侧导航 + 内容区。首屏是标定入口（起点灵敏度、当前基准、最近结果），
-第二页是靶场入口（进入独立运行的全屏 3D 射击场），其余两项暂为占位；
+第二页是靶场入口（进入独立运行的全屏 3D 射击场），第三页是训练记录
+（标定 / 靶场 / 点小球三类，读 ~/.aimprint/data/records.json），换算页暂为占位；
 进场时从镜头推近处落位。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
@@ -16,10 +17,10 @@ from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
                            QPainter, QPainterPath, QPen, QRadialGradient)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
-from src.core import calib_store, settings
+from src.core import calib_store, record_store, settings
 from src.core.i18n import tr
 from src.ui import theme
-from src.ui.widgets import LinkButton, RowButton, ui_font
+from src.ui.widgets import LinkButton, RowButton, SegmentedControl, ui_font
 
 RAIL_W = 76
 STEP = 0.016
@@ -61,6 +62,14 @@ RANGE_BTN_W = 360
 RANGE_DESC1_Y = 320
 RANGE_DESC2_Y = 418
 RANGE_HINT_Y = 472
+# 记录页：分类分段控件 + 可滚动记录卡片
+RECORDS_SEG_Y = 228
+RECORDS_SEG_W = 360
+RECORDS_TOP = 300
+RECORDS_CARD_H = 92
+RECORDS_CARD_GAP = 10
+RECORDS_PITCH = RECORDS_CARD_H + RECORDS_CARD_GAP
+RECORDS_BOTTOM_PAD = 34
 PANEL_TOP = 146
 PANEL_H = 316
 RECENT_Y = 540
@@ -124,6 +133,61 @@ def _result_token(data):
             data.get("suggested_dpi"))
 
 
+def _record_number(value):
+    """记录里的数值字段转 float；缺失或非法时返回 None，显示为占位符。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _fmt_sens_opt(value):
+    number = _record_number(value)
+    return _format_sens(number) if number is not None and number > 0 else "—"
+
+
+def _fmt_int(value, digits=0, suffix=""):
+    number = _record_number(value)
+    return "—" if number is None else f"{number:.{digits}f}{suffix}"
+
+
+def _fmt_pct(value, scale=100.0):
+    """比率（0..1）转百分比；fit_pct 这类已是 0..100 的传 scale=1.0。"""
+    number = _record_number(value)
+    return "—" if number is None else f"{number * scale:.0f}%"
+
+
+def _fmt_ratio(part, total):
+    a, b = _record_number(part), _record_number(total)
+    return "—" if a is None or b is None else f"{a:.0f}/{b:.0f}"
+
+
+def _fmt_spread(value):
+    number = _record_number(value)
+    return "—" if number is None else f"±{number:.1f}%"
+
+
+def _fmt_speed(value):
+    number = _record_number(value)
+    return "—" if number is None else f"{number:.0f} m/s"
+
+
+def _fmt_duration(value):
+    number = _record_number(value)
+    if number is None:
+        return "—"
+    total = max(0, int(round(number)))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _fmt_avg_time(value):
+    number = _record_number(value)
+    return "—" if number is None else f"{number:.2f}s"
+
+
 class MainView(QWidget):
     """主界面：左侧竖排导航 + 内容区，进场时从镜头推近处落位。"""
 
@@ -151,6 +215,7 @@ class MainView(QWidget):
         self._timer.timeout.connect(self._tick)
         self._build_home()
         self._build_range_page()
+        self._build_records_page()
 
     # ---------- 首屏控件 ----------
 
@@ -200,6 +265,18 @@ class MainView(QWidget):
 
         self._layout_home()
 
+    def _build_records_page(self):
+        """记录页：标定 / 靶场 / 点小球三个分类用分段控件切换，列表自绘。"""
+        self._records_page = QWidget(self)
+        self._records_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._records_page.hide()
+        self._records = []
+        self._records_cat = "calibration"
+        self._records_scroll = 0.0
+        self._records_seg = SegmentedControl(self._records_options(), self._records_page)
+        self._records_seg.changed.connect(self._on_records_category)
+        self._layout_home()
+
     def _make_edit(self, placeholder):
         edit = QLineEdit(self._home)
         edit.setPlaceholderText(placeholder)
@@ -216,6 +293,7 @@ class MainView(QWidget):
         self._start_btn.setText(tr("home.start"))
         self._free_btn.setText(tr("range.mode_free"))
         self._click_btn.setText(tr("range.mode_click"))
+        self._records_seg.setOptions(self._records_options())
         self._layout_home()
         self.update()
 
@@ -255,6 +333,11 @@ class MainView(QWidget):
                                        RANGE_BTN_W, INPUT_H)
             self._click_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN2_Y - oy),
                                         RANGE_BTN_W, INPUT_H)
+        if hasattr(self, "_records_page"):
+            self._records_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
+            self._records_seg.setGeometry(int(m["x0"] - ox),
+                                          int(RECORDS_SEG_Y - oy),
+                                          RECORDS_SEG_W, INPUT_H)
         self._sync_home_state()
 
     def _toggle_dpi(self):
@@ -385,6 +468,9 @@ class MainView(QWidget):
         page = getattr(self, "_range_page", None)
         if page is not None:
             widgets.append((1, page))
+        records = getattr(self, "_records_page", None)
+        if records is not None:
+            widgets.append((2, records))
         return widgets
 
     def _set_page_motion(self, widget, dx, dy, alpha):
@@ -716,6 +802,8 @@ class MainView(QWidget):
             self._paint_home(painter, area)
         elif page == 1:
             self._paint_range(painter, area)
+        elif page == 2:
+            self._paint_records(painter, area)
         else:
             self._paint_pending(painter, area, page)
         painter.restore()
@@ -881,13 +969,225 @@ class MainView(QWidget):
         painter.setPen(color)
         painter.drawText(QPointF(x0, RANGE_HINT_Y), text)
 
+    # ---------- 记录页 ----------
+
+    def _records_options(self):
+        return (("calibration", tr("records.tab_calibration")),
+                ("range", tr("records.tab_range")),
+                ("click", tr("records.tab_click")))
+
+    def refresh_records(self):
+        """重新读取本地记录（靶场/标定进程结束后调用）；停在记录页时立即重绘。"""
+        self._records = record_store.load_records()
+        self._clamp_records_scroll()
+        self.update()
+
+    def _on_records_category(self, key):
+        if key == self._records_cat:
+            return
+        self._records_cat = key
+        self._records_scroll = 0.0
+        self.update()
+
+    def _records_visible_height(self):
+        return max(0.0, self.height() - RECORDS_BOTTOM_PAD - RECORDS_TOP)
+
+    def _records_max_scroll(self):
+        count = len(record_store.records_of(self._records_cat, self._records))
+        if count <= 0:
+            return 0.0
+        content = count * RECORDS_PITCH - RECORDS_CARD_GAP
+        return max(0.0, content - self._records_visible_height())
+
+    def _clamp_records_scroll(self):
+        self._records_scroll = max(0.0, min(self._records_scroll,
+                                            self._records_max_scroll()))
+
+    def _record_rows(self, kind):
+        """把某一类记录转成 (时间, 摘要, [(标签, 数值, 是否主指标), ...]) 列表。"""
+        rows = []
+        for record in record_store.records_of(kind, self._records):
+            data = record.get("data") or {}
+            saved = str(record.get("saved_at") or "")
+            stamp = saved.replace("T", " ")[:16] if len(saved) >= 16 else (saved or "—")
+            if kind == "calibration":
+                meta, metrics = self._calibration_row(data)
+            elif kind == "range":
+                meta, metrics = self._range_row(data)
+            else:
+                meta, metrics = self._click_row(data)
+            rows.append((stamp, meta, metrics))
+        return rows
+
+    def _calibration_row(self, data):
+        preset = data.get("preset")
+        if preset not in ("loose", "standard", "strict"):
+            preset = "standard"
+        meta_key = ("records.calib_meta" if data.get("applied")
+                    else "records.calib_meta_skipped")
+        meta = tr(meta_key, preset=tr(f"records.calib_preset_{preset}"))
+        dpi = _record_number(data.get("dpi"))
+        metrics = [
+            (tr("records.m_suggested"), _fmt_sens_opt(data.get("suggested_sens")), True),
+            (tr("records.m_counts"), _fmt_int(data.get("counts360")), False),
+            (tr("records.m_spread"), _fmt_spread(data.get("ci_pct")), False),
+            (tr("records.m_valid"),
+             _fmt_ratio(data.get("valid_count"), data.get("total_rounds")), False),
+            (tr("records.m_start_sens"), _fmt_sens_opt(data.get("sens")), False),
+            (tr("records.m_dpi"),
+             _format_dpi(dpi) if dpi is not None and dpi > 0 else "—", False),
+        ]
+        return meta, metrics
+
+    def _range_row(self, data):
+        meta = tr("records.range_meta")
+        metrics = [
+            (tr("records.m_accuracy"), _fmt_pct(data.get("accuracy")), True),
+            (tr("records.m_hits"), _fmt_ratio(data.get("hits"), data.get("shots")), False),
+            (tr("records.m_sens"), _fmt_sens_opt(data.get("sens")), False),
+            (tr("records.m_counts"), _fmt_int(data.get("counts360")), False),
+            (tr("records.m_bullet"), _fmt_speed(data.get("bullet_speed")), False),
+            (tr("records.m_duration"), _fmt_duration(data.get("duration")), False),
+        ]
+        return meta, metrics
+
+    def _click_row(self, data):
+        verdict = data.get("verdict")
+        if verdict not in ("excellent", "good", "fair", "low"):
+            verdict = "low"
+        meta = tr("records.click_meta",
+                  verdict=tr(f"records.click_verdict_{verdict}"),
+                  one=_fmt_pct(data.get("one_tap_rate")),
+                  pace=_fmt_pct(data.get("pace_ratio")),
+                  path=_fmt_pct(data.get("directness")))
+        metrics = [
+            (tr("records.m_fit"), _fmt_pct(data.get("fit_pct"), 1.0), True),
+            (tr("records.m_accuracy"), _fmt_pct(data.get("accuracy")), False),
+            (tr("records.m_cleared"), _fmt_ratio(data.get("hits"), data.get("balls")), False),
+            (tr("records.m_shots"), _fmt_int(data.get("shots")), False),
+            (tr("records.m_sens"), _fmt_sens_opt(data.get("sens")), False),
+            (tr("records.m_avg"), _fmt_avg_time(data.get("avg_time")), False),
+        ]
+        return meta, metrics
+
+    def _paint_records(self, painter, area):
+        """记录页：标题、分类切换（控件承载）与按分类滚动的记录卡片列表。"""
+        x0 = RAIL_W + PAGE_PAD
+        right = self.width() - PAGE_PAD
+
+        painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, TITLE_Y), tr("records.title"))
+
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(x0, DESC_Y, right - x0, 40),
+                         Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
+                         | Qt.AlignmentFlag.AlignTop, tr("records.subtitle"))
+
+        rows = self._record_rows(self._records_cat)
+        painter.setFont(_mono_font(12))
+        painter.setPen(QColor(theme.TEXT_FAINT))
+        painter.drawText(QRectF(x0 + RECORDS_SEG_W + 18, RECORDS_SEG_Y,
+                                right - x0 - RECORDS_SEG_W - 18, INPUT_H),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         tr("records.count", n=len(rows)))
+
+        list_rect = QRectF(x0, RECORDS_TOP, right - x0,
+                           max(0.0, self._records_visible_height()))
+        if not rows:
+            self._paint_records_empty(painter, list_rect, self._records_cat)
+            return
+
+        painter.save()
+        painter.setClipRect(list_rect)
+        for index, (stamp, meta, metrics) in enumerate(rows):
+            top = list_rect.top() + index * RECORDS_PITCH - self._records_scroll
+            if top + RECORDS_CARD_H < list_rect.top() - 1:
+                continue
+            if top > list_rect.bottom() + 1:
+                break
+            card = QRectF(list_rect.left(), top, list_rect.width(), RECORDS_CARD_H)
+            self._paint_record_card(painter, card, stamp, meta, metrics)
+        painter.restore()
+
+        limit = self._records_max_scroll()
+        if limit > 0.5:
+            self._paint_records_scrollbar(painter, list_rect, len(rows), limit)
+
+    def _paint_record_card(self, painter, rect, stamp, meta, metrics):
+        """单条记录：左上时间、右上摘要，下方一排等宽指标（首个为主指标）。"""
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.setBrush(QColor(255, 255, 255, 4))
+        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+
+        pad = 18.0
+        painter.setFont(_mono_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(rect.left() + pad, rect.top() + 27), stamp)
+
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_FAINT))
+        painter.drawText(QRectF(rect.left() + 150, rect.top() + 12,
+                                rect.width() - 150 - pad, 22),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                         meta)
+
+        inner_left = rect.left() + pad
+        col_w = (rect.width() - pad * 2) / max(1, len(metrics))
+        label_font = ui_font(10, QFont.Weight.Medium, 0.4)
+        for index, (label, value, primary) in enumerate(metrics):
+            cx = inner_left + index * col_w
+            painter.setFont(label_font)
+            painter.setPen(QColor(theme.TEXT_FAINT))
+            painter.drawText(QPointF(cx, rect.top() + 58), label)
+            painter.setFont(_mono_font(17, QFont.Weight.DemiBold if primary
+                                       else QFont.Weight.Normal))
+            painter.setPen(QColor(theme.ACCENT_HI if primary else theme.TEXT))
+            painter.drawText(QPointF(cx, rect.top() + 82), value)
+
+    def _paint_records_scrollbar(self, painter, list_rect, count, limit):
+        total = count * RECORDS_PITCH - RECORDS_CARD_GAP
+        visible = list_rect.height()
+        thumb_h = max(28.0, visible * visible / max(1.0, total))
+        travel = visible - thumb_h
+        thumb_top = list_rect.top() + (travel * self._records_scroll / limit
+                                       if limit > 0 else 0.0)
+        x = list_rect.right() + 10
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 10))
+        painter.drawRoundedRect(QRectF(x, list_rect.top(), 4, visible), 2, 2)
+        painter.setBrush(QColor(theme.EDGE_HI))
+        painter.drawRoundedRect(QRectF(x, thumb_top, 4, thumb_h), 2, 2)
+
+    def _paint_records_empty(self, painter, rect, kind):
+        """该分类还没有记录时的空状态提示。"""
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.setBrush(QColor(255, 255, 255, 3))
+        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        center = rect.center()
+        painter.setPen(QPen(QColor(theme.ACCENT), 1.2))
+        half = 22
+        painter.drawLine(QPointF(center.x() - half, center.y() - 50),
+                         QPointF(center.x() + half, center.y() - 50))
+
+        painter.setFont(ui_font(14, QFont.Weight.DemiBold))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(rect.left(), center.y() - 28, rect.width(), 24),
+                         Qt.AlignmentFlag.AlignCenter,
+                         tr(f"records.empty_{kind}_title"))
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_FAINT))
+        painter.drawText(QRectF(rect.left(), center.y() + 2, rect.width(), 22),
+                         Qt.AlignmentFlag.AlignCenter,
+                         tr(f"records.empty_{kind}_desc"))
+
     def _paint_pending(self, painter, area, page):
-        """记录与换算两个导航页的占位内容，接入对应功能后逐个替换。"""
+        """换算导航页的占位内容，接入对应功能后替换。"""
         keys = {
-            2: ("home.records_pending_title", "home.records_pending_desc"),
             3: ("home.convert_pending_title", "home.convert_pending_desc"),
         }
-        title_key, desc_key = keys.get(page, keys[2])
+        title_key, desc_key = keys.get(page, keys[3])
         center = area.center()
 
         painter.setFont(ui_font(15))
@@ -914,6 +1214,9 @@ class MainView(QWidget):
         self._switch_prev = self._active
         self._active = index
         self._notice_key = None
+        if index == 2:
+            self._records = record_store.load_records()
+            self._clamp_records_scroll()
         if self._switch_anim is not None:
             self._switch_anim.stop()
             self._switch_anim = None
@@ -956,6 +1259,19 @@ class MainView(QWidget):
                            else Qt.CursorShape.ArrowCursor)
             self.update()
         super().mouseMoveEvent(event)
+
+    def mouseWheelEvent(self, event):
+        """记录页：滚轮上下翻看更早的记录，其余页面交回默认处理。"""
+        if self._active == 2 and self._switch_value is None:
+            limit = self._records_max_scroll()
+            delta = event.angleDelta().y()
+            if limit > 0.0 and delta:
+                step = delta / 120.0 * RECORDS_PITCH
+                self._records_scroll = max(0.0, min(self._records_scroll - step, limit))
+                self.update()
+                event.accept()
+                return
+        super().mouseWheelEvent(event)
 
     def leaveEvent(self, event):
         if self._hover_settings or self._hover_nav != -1:

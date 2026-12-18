@@ -19,30 +19,8 @@ from panda3d.core import (CardMaker, ColorBlendAttrib, Geom, GeomNode,
                           GeomVertexWriter, Point3, TransparencyAttrib, Vec3)
 
 from src.range import mesh, models
-from src.range.clicker import BALL_ANGLE_RADIUS
 
 CAMERA_POS = Vec3(0.0, 0.0, 1.65)
-
-# 点小球模式：球放在视线前方固定距离，角半径与命中判定共用
-CLICK_BALL_DIST = 11.0
-CLICK_BALL_RADIUS = CLICK_BALL_DIST * math.tan(math.radians(BALL_ANGLE_RADIUS))
-CLICK_BALL_HALO_SCALE = 3.4
-CLICK_BALL_TINT = (1.0, 0.95, 0.88)
-CLICK_BALL_HOT_TINT = (1.0, 0.98, 0.92)
-CLICK_BALL_HALO = (0.34, 0.23, 0.14)
-CLICK_BALL_HALO_HOT = (0.60, 0.43, 0.30)
-
-
-def click_ball_position(yaw_deg, pitch_deg):
-    """点小球世界坐标：yaw 向右为正、pitch 向上为正（度），距镜头固定距离。"""
-    yaw = math.radians(yaw_deg)
-    pitch = math.radians(pitch_deg)
-    cp = math.cos(pitch)
-    return Vec3(
-        CAMERA_POS[0] + CLICK_BALL_DIST * cp * math.sin(yaw),
-        CAMERA_POS[1] + CLICK_BALL_DIST * cp * math.cos(yaw),
-        CAMERA_POS[2] + CLICK_BALL_DIST * math.sin(pitch),
-    )
 
 # 厂房大厅：3 跨 × 11 跨的 6 米柱网，18m 宽 × 66m 长 × 6m 檐高
 HALL_HALF_W = 9.0
@@ -194,9 +172,11 @@ class Tracer:
     WIDTH = 0.085
     TIP_SIZE = 0.55
 
-    def __init__(self, parent, start, end, t0, duration):
+    def __init__(self, parent, start, end, t0, duration, scale=1.0):
         self.t0 = t0
         self.duration = max(duration, 1e-4)
+        self._width = self.WIDTH * scale
+        self._tip_size = self.TIP_SIZE * scale
         self.start = Vec3(start)
         self.end = Vec3(end)
         delta = self.end - self.start
@@ -209,7 +189,7 @@ class Tracer:
         side = self._dir.cross(view)
         if side.length() < 1e-5:
             side = Vec3(1.0, 0.0, 0.0)
-        self._side = side / side.length() * self.WIDTH
+        self._side = side / side.length() * self._width
 
         self.pivot = parent.attachNewNode("tracer")
         self.pivot.setPos(self.start)
@@ -275,59 +255,11 @@ class Tracer:
             self._tip.setPos(head)
             self._tip.show()
         # 接近弹着点时光斑收小
-        self._tip.setScale(self.TIP_SIZE * (1.0 - 0.45 * min(1.0, progress)))
+        self._tip.setScale(self._tip_size * (1.0 - 0.45 * min(1.0, progress)))
         return True
 
     def destroy(self):
         self.pivot.removeNode()
-
-
-class Burst:
-    """命中爆闪：叠加混合的亮核与外层光晕，快速放大并衰减，像子弹打碎小球的一瞬。"""
-
-    DURATION = 0.26
-
-    def __init__(self, parent, pos, t0):
-        self.t0 = t0
-        self.node = parent.attachNewNode("burst")
-        self.node.setBillboardPointEye()
-        self.node.setPos(pos)
-        # 亮核 + 外层暖色光晕，两层一起撑到球的大小附近，远看也清楚
-        self._core = self._card("burst-core", "fx_core", 71)
-        self._halo = self._card("burst-halo", "fx_halo", 70)
-        self._apply(0.0)
-
-    def _card(self, name, texture, sort):
-        card = CardMaker(name)
-        card.setFrame(-0.5, 0.5, -0.5, 0.5)
-        node = self.node.attachNewNode(card.generate())
-        node.setTwoSided(True)
-        node.setTexture(models.load_fx_texture(texture))
-        node.setAttrib(ColorBlendAttrib.make(ColorBlendAttrib.MAdd,
-                                             ColorBlendAttrib.OOne,
-                                             ColorBlendAttrib.OOne))
-        node.setLightOff()
-        node.setDepthTest(False)
-        node.setDepthWrite(False)
-        node.setBin("transparent", sort)
-        return node
-
-    def _apply(self, k):
-        fade = (1.0 - k) ** 1.6
-        self._core.setScale(0.62 + 1.35 * k)
-        self._core.setColorScale(1.0 * fade, 0.88 * fade, 0.68 * fade, 1.0)
-        self._halo.setScale(1.15 + 2.35 * k)
-        self._halo.setColorScale(0.85 * fade, 0.56 * fade, 0.34 * fade, 1.0)
-
-    def update(self, t):
-        k = (t - self.t0) / self.DURATION
-        if k >= 1.0:
-            return False
-        self._apply(max(0.0, k))
-        return True
-
-    def destroy(self):
-        self.node.removeNode()
 
 
 class ViewModel:
@@ -416,100 +348,6 @@ class RangeScene:
         self._build_rails()
         self._tracer_root = self.root.attachNewNode("tracers")
         self.tracers = []
-        # 点小球层挂在 render 下、与 scene.root 平级，避免被光照管线接管
-        self._fx_layer = self.root.getParent().attachNewNode("ClickFxLayer")
-        self._build_click_ball()
-        self.bursts = []
-        self._ball_visible = False
-        self._ball_hot = False
-        self._ball_pulse_at = -1.0
-
-    # ---------- 点小球：目标球与命中爆闪 ----------
-
-    def _build_click_ball(self):
-        self._ball_root = self._fx_layer.attachNewNode("click-ball")
-        self._ball_root.setBillboardPointEye()
-
-        card = CardMaker("click-ball-body")
-        card.setFrame(-0.5, 0.5, -0.5, 0.5)
-        self._ball_body = self._ball_root.attachNewNode(card.generate())
-        self._ball_body.setTwoSided(True)
-        self._ball_body.setTexture(mesh.make_ball_texture())
-        self._ball_body.setTransparency(TransparencyAttrib.MAlpha)
-        self._ball_body.setLightOff()
-        self._ball_body.setDepthWrite(False)
-        self._ball_body.setBin("transparent", 40)
-
-        halo_card = CardMaker("click-ball-halo")
-        halo_card.setFrame(-0.5, 0.5, -0.5, 0.5)
-        self._ball_halo = self._ball_root.attachNewNode(halo_card.generate())
-        self._ball_halo.setTwoSided(True)
-        self._ball_halo.setTexture(models.load_fx_texture("fx_halo"))
-        self._ball_halo.setAttrib(ColorBlendAttrib.make(
-            ColorBlendAttrib.MAdd, ColorBlendAttrib.OOne,
-            ColorBlendAttrib.OOne))
-        self._ball_halo.setLightOff()
-        self._ball_halo.setDepthWrite(False)
-        self._ball_halo.setBin("transparent", 39)
-        self._ball_root.hide()
-
-    def set_targets_visible(self, visible):
-        """点小球模式只留小球，靶架整体隐藏；自由训练保持可见。"""
-        for target in self.targets:
-            if visible:
-                target.root.show()
-            else:
-                target.root.hide()
-
-    def place_click_ball(self, yaw_deg, pitch_deg):
-        """把小球摆到指定视线方向（yaw 向右、pitch 向上为正，度）。"""
-        self._ball_root.setPos(click_ball_position(yaw_deg, pitch_deg))
-        self._ball_visible = True
-        self._ball_hot = False
-        self._ball_pulse_at = -1.0
-        self._ball_root.show()
-        self._apply_ball_pose(0.0)
-
-    def hide_click_ball(self):
-        self._ball_visible = False
-        self._ball_hot = False
-        self._ball_root.hide()
-
-    def set_click_ball_hot(self, hot):
-        self._ball_hot = bool(hot)
-
-    def pulse_click_ball(self, t):
-        """命中小球时轻轻一弹（球体放大后回收）。"""
-        self._ball_pulse_at = t + 0.16
-
-    def spawn_burst(self, pos, t0):
-        self.bursts.append(Burst(self._fx_layer, pos, t0))
-
-    def ray_end(self, origin, forward):
-        """视线射向场馆边界的落点，用于脱靶时的弹道终点。"""
-        s = self._edge_distance(origin, forward)
-        return Vec3(origin[0] + forward[0] * s,
-                    origin[1] + forward[1] * s,
-                    origin[2] + forward[2] * s)
-
-    def _apply_ball_pose(self, t):
-        if not self._ball_visible:
-            return
-        diameter = CLICK_BALL_RADIUS * 2.0
-        pulse = 0.5 + 0.5 * math.sin(t * 3.6)
-        boost = 1.0
-        if self._ball_pulse_at >= 0.0 and t < self._ball_pulse_at:
-            pop = (self._ball_pulse_at - t) / 0.16
-            boost = 1.0 + 0.26 * max(0.0, pop)
-        self._ball_body.setScale(diameter * (1.0 + 0.016 * pulse) * boost)
-        halo_s = diameter * CLICK_BALL_HALO_SCALE * (0.94 + 0.20 * pulse)
-        if self._ball_hot:
-            halo_s *= 1.16
-        self._ball_halo.setScale(halo_s)
-        tint = CLICK_BALL_HOT_TINT if self._ball_hot else CLICK_BALL_TINT
-        self._ball_body.setColorScale(*tint, 1.0)
-        halo_col = CLICK_BALL_HALO_HOT if self._ball_hot else CLICK_BALL_HALO
-        self._ball_halo.setColorScale(*halo_col, 1.0)
 
     # ---------- 静态场馆 ----------
 
@@ -638,14 +476,6 @@ class RangeScene:
             else:
                 tracer.destroy()
         self.tracers = alive
-        alive_bursts = []
-        for burst in self.bursts:
-            if burst.update(t):
-                alive_bursts.append(burst)
-            else:
-                burst.destroy()
-        self.bursts = alive_bursts
-        self._apply_ball_pose(t)
 
     # ---------- 射击判定 ----------
 

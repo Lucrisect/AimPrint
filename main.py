@@ -230,6 +230,7 @@ def main():
             return
         range_proc = None
         restore_window()
+        main_view.refresh_records()
         crashed = status == QProcess.ExitStatus.CrashExit or code != 0
         if crashed:
             main_view.show_notice("home.notice_launch_failed")
@@ -267,6 +268,7 @@ def main():
         calib_proc = None
         restore_window()
         main_view.refresh_baseline()
+        main_view.refresh_records()
         crashed = status == QProcess.ExitStatus.CrashExit or code != 0
         if crashed:
             main_view.show_notice("home.notice_calib_failed")

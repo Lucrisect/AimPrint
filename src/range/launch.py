@@ -111,6 +111,9 @@ def main(argv=None):
         pass
     finally:
         try:
-            app.release_mouse()
+            app.on_exit()
         except Exception:
-            pass
+            try:
+                app.release_mouse()
+            except Exception:
+                pass

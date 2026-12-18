@@ -210,40 +210,6 @@ def make_flash_texture():
     return texture
 
 
-def make_ball_texture(name="click-ball", size=192):
-    """点小球的目标球贴图：左上受光的暖白球面，带透明软边。"""
-    image = PNMImage(size, size, 4)
-    center = (size - 1) * 0.5
-    lx, ly, lz = -0.45, 0.55, 0.70
-    ln = math.sqrt(lx * lx + ly * ly + lz * lz)
-    lx, ly, lz = lx / ln, ly / ln, lz / ln
-    for py in range(size):
-        ny = (center - py) / center
-        for px in range(size):
-            nx = (px - center) / center
-            r2 = nx * nx + ny * ny
-            if r2 >= 1.0:
-                image.setXelA(px, py, 0.0, 0.0, 0.0, 0.0)
-                continue
-            nz = math.sqrt(1.0 - r2)
-            diff = max(0.0, nx * lx + ny * ly + nz * lz)
-            rim = (1.0 - nz) ** 2.2
-            shade = 0.26 + 0.82 * diff
-            # 亮部偏暖白，暗部带一点冷灰，边缘收紧
-            red = min(1.0, 0.98 * shade + 0.10 * rim)
-            green = min(1.0, 0.94 * shade + 0.07 * rim)
-            blue = min(1.0, 0.88 * shade + 0.04 * rim)
-            alpha = 1.0 - _smooth(0.93, 1.0, math.sqrt(r2))
-            image.setXelA(px, py, red, green, blue, alpha)
-    texture = Texture(name)
-    texture.load(image)
-    texture.setMagfilter(SamplerState.FT_linear)
-    texture.setMinfilter(SamplerState.FT_linear)
-    texture.setWrapU(SamplerState.WM_clamp)
-    texture.setWrapV(SamplerState.WM_clamp)
-    return texture
-
-
 def make_crosshair_texture():
     """准星贴图：四段短线留出中心空隙，带一圈深色描边保证亮底也看得见。"""
     size = 64

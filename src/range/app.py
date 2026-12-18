@@ -5,8 +5,8 @@ app
 - free（自由训练）：固定靶、移动靶与掩体，左键射击，左上角显示灵敏度、
   counts/360、弹速与命中统计；
 - click（点小球）：先选 15 / 35 / 50 颗小球，再用当前灵敏度逐颗击破，
-  统计命中率、子弹消耗与灵敏度表现适配度；射击特效与自由训练同一套
-  （枪口焰、后坐力与弹道光带）。
+  统计命中率、子弹消耗与灵敏度表现适配度；场景用标定的方格房间，
+  射击特效沿用第一人称手枪的枪口焰、后坐力与弹道光带。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -20,14 +20,15 @@ from dataclasses import dataclass
 from panda3d.core import Filename, Vec3, WindowProperties
 from direct.showbase.ShowBase import ShowBase
 
-from src.core import paths
+from src.calib.render import CalibRenderer
+from src.core import paths, record_store
 from src.range.click_hud import ClickHud
+from src.range.click_scene import ClickScene, click_ball_position
 from src.range.clicker import (BALL_ANGLE_RADIUS, CLICK_TIERS,
                                DEFAULT_CLICK_COUNT, M_YAW, ClickSession)
 from src.range.hud import RangeHud
 from src.range.render import RangeRenderer
-from src.range.scene import (CAMERA_POS, RangeScene, ViewModel,
-                             click_ball_position)
+from src.range.scene import CAMERA_POS, RangeScene, ViewModel
 
 # CS 系口径：θ(度) = counts × sens × m_yaw
 DEFAULT_SENS = 2.0
@@ -108,23 +109,26 @@ class RangeApp(ShowBase):
         self.click_summary = None
         self._click_finish_at = None
         self._pending_bursts = []
+        self._record_saved = False
 
         self._setup_appearance(fov)
         self._setup_fonts()
-        self.scene = RangeScene(self.render, self._font_bold, self.loader)
         self.viewmodel = ViewModel(self.camera, self.loader)
-        self.scene.update(0.0)
-        self.renderer = RangeRenderer(self, self.scene, self.viewmodel)
-
         self.hud = None
         self.click_hud = None
         if self.mode == "free":
+            self.scene = RangeScene(self.render, self._font_bold, self.loader)
+            self.scene.update(0.0)
+            self.renderer = RangeRenderer(self, self.scene, self.viewmodel)
             self.hud = RangeHud(self, self._font_label, self._font_mono,
                                 self._font_ui, self._cjk_ok)
         else:
+            # 点小球用标定的方格房间，不是自由训练的靶场大厅
+            self.scene = ClickScene(self.render, self.loader)
+            self.scene.update(0.0)
+            self.renderer = CalibRenderer(self, self.viewmodel)
             if self._lang == "zh_CN" and not self._cjk_ok:
                 self._lang = "en_US"
-            self.scene.set_targets_visible(False)
             self.click_hud = ClickHud(self, self._font_label, self._font_mono,
                                       self._font_ui, self._cjk_ok,
                                       self._lang, self.sens)
@@ -313,6 +317,7 @@ class RangeApp(ShowBase):
         self._pending_bursts = []
         self.click_session = None
         self.click_summary = None
+        self._record_saved = False
         self.scene.hide_click_ball()
         self.scene.set_click_ball_hot(False)
         self.click_hud.set_crosshair_hot(False)
@@ -410,6 +415,40 @@ class RangeApp(ShowBase):
                                          if self.click_session else None)
         if summary is not None:
             self.click_hud.show_summary(summary)
+            self._save_click_record(summary)
+
+    # ---------- 训练记录 ----------
+
+    def _save_click_record(self, summary):
+        """一轮点小球打完，把完整汇总（灵敏度、命中、节奏等）记入 data。"""
+        if summary is None or self._record_saved:
+            return
+        self._record_saved = True
+        record_store.add_record("click", summary.as_dict())
+
+    def _save_free_record(self):
+        """自由训练退出时记一场；至少开过一枪才记，避免空场占位。"""
+        if self._record_saved or self._shots <= 0:
+            return
+        self._record_saved = True
+        shots = self._shots
+        hits = self._hits
+        record_store.add_record("range", {
+            "sens": round(self.sens, 4),
+            "counts360": round(360.0 / (self.sens * M_YAW), 2),
+            "bullet_speed": round(self.bullet_speed, 1),
+            "shots": shots,
+            "hits": hits,
+            "accuracy": round(hits / shots, 4),
+            "duration": round(self._now(), 1),
+        })
+
+    def on_exit(self):
+        """退出前收尾：补记当前模式的记录（若有），恢复系统鼠标。可重复调用。"""
+        if self.mode == "free":
+            self._save_free_record()
+        self._lock_enabled = False
+        self.release_mouse()
 
     # ---------- 点小球：输入事件 ----------
 
@@ -518,7 +557,7 @@ class RangeApp(ShowBase):
 
         self.scene.update(now)
         self.viewmodel.update(now)
-        self.renderer.update(now)
+        self.renderer.update()
         self.click_hud.update(t)
         return task.cont
 
@@ -528,6 +567,5 @@ class RangeApp(ShowBase):
                            self._shots, self._hits, self._resolved)
 
     def _quit(self):
-        self._lock_enabled = False
-        self.release_mouse()
+        self.on_exit()
         self.userExit()
