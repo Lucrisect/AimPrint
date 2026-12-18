@@ -21,7 +21,7 @@ def config_file() -> Path:
 
 
 def data_dir() -> Path:
-    """用户数据目录（灵敏度标定结果等），功能未开发前只预留。"""
+    """用户数据目录（灵敏度标定结果、训练记录等）。"""
     return app_dir() / "data"
 
 

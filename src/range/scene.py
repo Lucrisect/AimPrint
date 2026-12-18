@@ -172,9 +172,11 @@ class Tracer:
     WIDTH = 0.085
     TIP_SIZE = 0.55
 
-    def __init__(self, parent, start, end, t0, duration):
+    def __init__(self, parent, start, end, t0, duration, scale=1.0):
         self.t0 = t0
         self.duration = max(duration, 1e-4)
+        self._width = self.WIDTH * scale
+        self._tip_size = self.TIP_SIZE * scale
         self.start = Vec3(start)
         self.end = Vec3(end)
         delta = self.end - self.start
@@ -187,7 +189,7 @@ class Tracer:
         side = self._dir.cross(view)
         if side.length() < 1e-5:
             side = Vec3(1.0, 0.0, 0.0)
-        self._side = side / side.length() * self.WIDTH
+        self._side = side / side.length() * self._width
 
         self.pivot = parent.attachNewNode("tracer")
         self.pivot.setPos(self.start)
@@ -253,7 +255,7 @@ class Tracer:
             self._tip.setPos(head)
             self._tip.show()
         # 接近弹着点时光斑收小
-        self._tip.setScale(self.TIP_SIZE * (1.0 - 0.45 * min(1.0, progress)))
+        self._tip.setScale(self._tip_size * (1.0 - 0.45 * min(1.0, progress)))
         return True
 
     def destroy(self):

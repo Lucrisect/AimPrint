@@ -65,13 +65,14 @@ def is_compiled():
     return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
 
-def range_command(sens):
+def range_command(sens, mode="free", lang="zh_CN"):
     """构造训练场进程：返回 (程序, 参数, 工作目录)。
 
     Nuitka 打包后 sys.executable 指向包内并不存在的 python.exe，直接启动会报
     “系统找不到指定的文件”；打包态要用当前 exe 本身（sys.argv[0]）。
+    mode 为 free（自由训练）或 click（点小球）；lang 决定点小球界面文案。
     """
-    args = ["--sens", f"{sens:.6g}"]
+    args = ["--sens", f"{sens:.6g}", "--mode", mode, "--lang", lang]
     if is_compiled():
         return os.path.abspath(sys.argv[0]), ["--range"] + args, None
     root = os.path.dirname(os.path.abspath(__file__))
@@ -229,17 +230,18 @@ def main():
             return
         range_proc = None
         restore_window()
+        main_view.refresh_records()
         crashed = status == QProcess.ExitStatus.CrashExit or code != 0
         if crashed:
             main_view.show_notice("home.notice_launch_failed")
 
-    def start_range():
+    def start_range(mode="free"):
         # 另起进程进入全屏靶场，主窗口先让开；靶场退出后恢复
         nonlocal range_proc
         if range_proc is not None and range_proc.state() != QProcess.ProcessState.NotRunning:
             return
         sens, _dpi = settings.load_calibration_start()
-        program, args, workdir = range_command(sens)
+        program, args, workdir = range_command(sens, mode, i18n.get_language())
         proc = QProcess(window)
         if workdir:
             proc.setWorkingDirectory(workdir)
@@ -266,6 +268,7 @@ def main():
         calib_proc = None
         restore_window()
         main_view.refresh_baseline()
+        main_view.refresh_records()
         crashed = status == QProcess.ExitStatus.CrashExit or code != 0
         if crashed:
             main_view.show_notice("home.notice_calib_failed")
