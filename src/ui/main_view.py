@@ -237,6 +237,8 @@ class MainView(QWidget):
         self._announcement = announcement.load()
         self._announce_unread = announcement.has_unread(self._announcement)
         self._announcement_scroll = 0.0
+        self._announcement_target = 0.0
+        self._announcement_anim = None
         self._board_doc = None
         self._board_key = None
         self._board_doc_height = 0.0
@@ -315,6 +317,8 @@ class MainView(QWidget):
         self._records = []
         self._records_cat = "calibration"
         self._records_scroll = 0.0
+        self._records_target = 0.0
+        self._records_anim = None
         self._records_seg = SegmentedControl(self._records_options(), self._records_page)
         self._records_seg.changed.connect(self._on_records_category)
         self._layout_home()
@@ -338,7 +342,7 @@ class MainView(QWidget):
         self._records_seg.setOptions(self._records_options())
         self._layout_home()
         self._invalidate_board()
-        self._announcement_scroll = 0.0
+        self._reset_scroll("_announcement")
         self.update()
 
     def _home_metrics(self):
@@ -929,7 +933,7 @@ class MainView(QWidget):
         """启动拉取完成后由主线程调用：刷新公告板与未读红点。"""
         self._announcement = data if isinstance(data, dict) else announcement.load()
         self._announce_unread = announcement.has_unread(self._announcement)
-        self._announcement_scroll = 0.0
+        self._reset_scroll("_announcement")
         self._invalidate_board()
         self.update()
 
@@ -1109,6 +1113,7 @@ class MainView(QWidget):
 
         max_scroll = max(0.0, self._board_doc_height - content.height())
         self._announcement_scroll = max(0.0, min(self._announcement_scroll, max_scroll))
+        self._announcement_target = max(0.0, min(self._announcement_target, max_scroll))
         painter.save()
         painter.setClipRect(content)
         painter.translate(content.left(), content.top() - self._announcement_scroll)
@@ -1314,8 +1319,14 @@ class MainView(QWidget):
         if key == self._records_cat:
             return
         self._records_cat = key
-        self._records_scroll = 0.0
+        self._reset_scroll("_records")
         self.update()
+
+    def _reset_scroll(self, prefix):
+        """回到顶部并停掉进行中的滚动动画。"""
+        self._stop_scroll_anim(prefix)
+        setattr(self, prefix + "_scroll", 0.0)
+        setattr(self, prefix + "_target", 0.0)
 
     def _records_visible_height(self):
         return max(0.0, self.height() - RECORDS_BOTTOM_PAD - RECORDS_TOP)
@@ -1328,8 +1339,10 @@ class MainView(QWidget):
         return max(0.0, content - self._records_visible_height())
 
     def _clamp_records_scroll(self):
-        self._records_scroll = max(0.0, min(self._records_scroll,
-                                            self._records_max_scroll()))
+        limit = self._records_max_scroll()
+        self._stop_scroll_anim("_records")
+        self._records_scroll = max(0.0, min(self._records_scroll, limit))
+        self._records_target = self._records_scroll
 
     def _record_rows(self, kind):
         """把某一类记录转成 (时间, 摘要, [(标签, 数值, 是否主指标), ...]) 列表。"""
@@ -1588,7 +1601,40 @@ class MainView(QWidget):
             self.update()
         super().mouseMoveEvent(event)
 
-    def mouseWheelEvent(self, event):
+    def _stop_scroll_anim(self, prefix):
+        anim = getattr(self, prefix + "_anim", None)
+        if anim is not None:
+            anim.stop()
+            setattr(self, prefix + "_anim", None)
+
+    def _scroll_to(self, prefix, target):
+        """平滑滚到目标位置：从当前显示值缓动过去，连续滚轮会接着更新目标。"""
+        target = float(target)
+        setattr(self, prefix + "_target", target)
+        self._stop_scroll_anim(prefix)
+        value_attr = prefix + "_scroll"
+        start = float(getattr(self, value_attr))
+        if abs(target - start) < 0.25:
+            setattr(self, value_attr, target)
+            self.update()
+            return
+        anim = QVariantAnimation(self)
+        anim.setStartValue(start)
+        anim.setEndValue(target)
+        anim.setDuration(int(min(420, max(110, abs(target - start) * 1.2))))
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(
+            lambda value, attr=value_attr: self._on_scroll_value(attr, value))
+        anim.finished.connect(
+            lambda attr=prefix + "_anim": setattr(self, attr, None))
+        setattr(self, prefix + "_anim", anim)
+        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
+    def _on_scroll_value(self, attr, value):
+        setattr(self, attr, float(value))
+        self.update()
+
+    def wheelEvent(self, event):
         """首页公告板与记录页：滚轮上下翻看内容，其余页面交回默认处理。"""
         if self._active == 0 and self._switch_value is None:
             _board, content = self._board_rects()
@@ -1597,9 +1643,8 @@ class MainView(QWidget):
             delta = event.angleDelta().y()
             if limit > 0.0 and delta:
                 step = delta / 120.0 * 56.0
-                self._announcement_scroll = max(0.0, min(self._announcement_scroll - step,
-                                                         limit))
-                self.update()
+                target = max(0.0, min(self._announcement_target - step, limit))
+                self._scroll_to("_announcement", target)
                 event.accept()
                 return
         if self._active == 3 and self._switch_value is None:
@@ -1607,11 +1652,11 @@ class MainView(QWidget):
             delta = event.angleDelta().y()
             if limit > 0.0 and delta:
                 step = delta / 120.0 * RECORDS_PITCH
-                self._records_scroll = max(0.0, min(self._records_scroll - step, limit))
-                self.update()
+                target = max(0.0, min(self._records_target - step, limit))
+                self._scroll_to("_records", target)
                 event.accept()
                 return
-        super().mouseWheelEvent(event)
+        super().wheelEvent(event)
 
     def leaveEvent(self, event):
         if self._hover_settings or self._hover_nav != -1:
