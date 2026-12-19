@@ -402,6 +402,14 @@ class CalibHud:
         self._dot.setPos(0.0, 0.0, 0.0)
         self._dot.setScale(dot_half, 1.0, dot_half)
 
+    def set_crosshair_visible(self, visible):
+        """打开菜单时隐藏准星，回到 3D 时恢复。"""
+        for node in (*self._outline, *self._bars, self._dot):
+            if visible:
+                node.show()
+            else:
+                node.hide()
+
     def set_crosshair_hot(self, hot):
         hot = bool(hot)
         if hot == self._cross_hot:

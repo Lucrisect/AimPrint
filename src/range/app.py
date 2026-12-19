@@ -20,17 +20,21 @@ from dataclasses import dataclass
 from panda3d.core import Filename, Vec3, WindowProperties
 from direct.showbase.ShowBase import ShowBase
 
+from src.calib.games import by_key
 from src.calib.render import CalibRenderer
 from src.core import paths, record_store
 from src.range.click_hud import ClickHud
 from src.range.click_scene import ClickScene, click_ball_position
 from src.range.clicker import (BALL_ANGLE_RADIUS, CLICK_TIERS,
-                               DEFAULT_CLICK_COUNT, M_YAW, ClickSession)
+                               DEFAULT_CLICK_COUNT, ClickSession)
 from src.range.hud import RangeHud
 from src.range.render import RangeRenderer
 from src.range.scene import CAMERA_POS, RangeScene, ViewModel
+from src.range.strings import text as range_text
+from src.scene_menu import (SENS_MAX, SENS_MIN, SENS_STEP_BUTTON,
+                            SENS_STEP_WHEEL, PauseMenu)
 
-# CS 系口径：θ(度) = counts × sens × m_yaw
+# 视角换算：θ(度) = counts × sens × yaw（yaw 取所选游戏档案）
 DEFAULT_SENS = 2.0
 DEFAULT_BULLET_SPEED = 120.0  # m/s，慢于真实弹速，便于看清飞行时间与提前量
 DEFAULT_FOV = 90.0
@@ -49,6 +53,16 @@ def load_start_sens():
     except (OSError, configparser.Error, TypeError, ValueError):
         return DEFAULT_SENS
     return value if math.isfinite(value) and value > 0 else DEFAULT_SENS
+
+
+def load_start_game():
+    """从用户配置读上次选的标定分类；不引入 settings（它会拉起 Qt）。"""
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(paths.config_file(), encoding="utf-8")
+        return parser.get("calibration", "game", fallback="").strip()
+    except (OSError, configparser.Error):
+        return ""
 
 
 def _load_font(loader, filename):
@@ -77,16 +91,22 @@ class _PendingShot:
 class RangeApp(ShowBase):
     def __init__(self, sens=None, bullet_speed=DEFAULT_BULLET_SPEED,
                  lock_mouse=True, fov=DEFAULT_FOV, mode="free",
-                 lang="zh_CN", click_count=DEFAULT_CLICK_COUNT):
+                 lang="zh_CN", click_count=DEFAULT_CLICK_COUNT, game=None):
         super().__init__()
         self.disableMouse()
 
         self.mode = mode if mode in MODES else "free"
         self._lang = lang
+        # 分类口径与标定一致：自由训练与点小球都按所选游戏的 yaw 换算视角
+        self.game = by_key(game or load_start_game())
+        self.yaw = self.game.yaw
         self.sens = float(sens) if (sens is not None and sens > 0) else load_start_sens()
         self.bullet_speed = max(float(bullet_speed), 1.0)
         self._lock_enabled = bool(lock_mouse)
         self._t0 = time.perf_counter()
+        self._paused_at = None
+        self._paused_total = 0.0
+        self._menu_open = False
         self._heading = 0.0
         self._pitch = 0.0
         self._recoil = 0.0
@@ -113,6 +133,8 @@ class RangeApp(ShowBase):
 
         self._setup_appearance(fov)
         self._setup_fonts()
+        if self._lang == "zh_CN" and not self._cjk_ok:
+            self._lang = "en_US"
         self.viewmodel = ViewModel(self.camera, self.loader)
         self.hud = None
         self.click_hud = None
@@ -121,29 +143,36 @@ class RangeApp(ShowBase):
             self.scene.update(0.0)
             self.renderer = RangeRenderer(self, self.scene, self.viewmodel)
             self.hud = RangeHud(self, self._font_label, self._font_mono,
-                                self._font_ui, self._cjk_ok)
+                                self._font_ui, self._cjk_ok, self._lang)
         else:
             # 点小球用标定的方格房间，不是自由训练的靶场大厅
             self.scene = ClickScene(self.render, self.loader)
             self.scene.update(0.0)
             self.renderer = CalibRenderer(self, self.viewmodel)
-            if self._lang == "zh_CN" and not self._cjk_ok:
-                self._lang = "en_US"
             self.click_hud = ClickHud(self, self._font_label, self._font_mono,
                                       self._font_ui, self._cjk_ok,
-                                      self._lang, self.sens)
+                                      self._lang, self.sens, yaw=self.yaw)
 
+        self.pause_menu = PauseMenu(
+            self, self._font_label, self._font_ui,
+            lambda key, **kw: range_text(self._lang, key, **kw),
+            sens=self.sens,
+            counts=360.0 / (self.sens * self.yaw))
         self._apply_camera()
         if self.mode == "free":
             self._update_hud()
 
-        self.accept("escape", self._quit)
+        self.accept("escape", self._on_escape)
         if self.mode == "free":
             self.accept("mouse1", self._shoot)
         else:
             self.accept("mouse1", self._on_click)
             self.accept("enter", self._on_enter)
             self.accept("mouse3", self._on_right_click)
+        self.accept("wheel_up", self._on_wheel, [1])
+        self.accept("wheel_down", self._on_wheel, [-1])
+        self.accept("arrow_right", self._on_sens_key, [1])
+        self.accept("arrow_left", self._on_sens_key, [-1])
         self.accept("window-event", self._on_window_event)
         self.taskMgr.add(self._tick, "range-tick")
 
@@ -153,7 +182,10 @@ class RangeApp(ShowBase):
     # ---------- 初始化 ----------
 
     def _now(self):
-        return time.perf_counter() - self._t0
+        # 菜单打开时暂停时钟：点小球时长 / 弹道结算不会把菜单时间算进去
+        if self._paused_at is not None:
+            return self._paused_at - self._t0 - self._paused_total
+        return time.perf_counter() - self._t0 - self._paused_total
 
     def _setup_appearance(self, fov):
         # 距离雾由 render.LIT_FS 计算，这里只设底色与镜头
@@ -196,15 +228,22 @@ class RangeApp(ShowBase):
         except Exception:
             pass
 
+    def _should_lock_mouse(self):
+        """当前阶段是否该把鼠标锁进第一人称视角。"""
+        if not self._lock_enabled:
+            return False
+        if self.mode == "free":
+            return True
+        return self._stage in ("click", "click_finish")
+
     def _on_window_event(self, win):
         if win != self.win:
             return
         props = win.getProperties()
         active = (bool(props.getOpen()) and bool(props.getForeground())
                   and not bool(props.getMinimized()))
-        wants_lock = (self.mode == "free"
-                      or self._stage in ("click", "click_finish"))
-        if active and self._lock_enabled and not self._locked and wants_lock:
+        wants_lock = (self._should_lock_mouse() and not self._menu_open)
+        if active and not self._locked and wants_lock:
             self._lock_mouse()
         elif not active and self._locked:
             self.release_mouse()
@@ -227,7 +266,7 @@ class RangeApp(ShowBase):
 
         dx = max(-MOUSE_DELTA_CLAMP, min(MOUSE_DELTA_CLAMP, dx))
         dy = max(-MOUSE_DELTA_CLAMP, min(MOUSE_DELTA_CLAMP, dy))
-        step = self.sens * M_YAW
+        step = self.sens * self.yaw
         self._heading -= dx * step
         self._pitch -= dy * step
         while self._heading > 180.0:
@@ -253,6 +292,8 @@ class RangeApp(ShowBase):
     # ---------- 自由训练：射击 ----------
 
     def _shoot(self):
+        if self._menu_click():
+            return
         if self._lock_enabled and not self._locked:
             return
         now = self._now()
@@ -341,12 +382,13 @@ class RangeApp(ShowBase):
         self._pitch = 0.0
         self._recoil = 0.0
         self._apply_camera()
-        self.click_session = ClickSession(self._click_total, self.sens)
+        self.click_session = ClickSession(self._click_total, self.sens,
+                                          yaw=self.yaw)
         ball = self.click_session.start(self._now(), 0.0, 0.0)
         self.scene.place_click_ball(ball.yaw, ball.pitch)
         self.click_hud.start_run(self._click_total, self.sens,
                                  self.bullet_speed,
-                                 360.0 / (self.sens * M_YAW))
+                                 360.0 / (self.sens * self.yaw))
         if self._lock_enabled:
             self._lock_mouse()
 
@@ -389,7 +431,7 @@ class RangeApp(ShowBase):
         self._recoil = min(self._recoil + 1.3, 3.4)
         self._apply_camera()
 
-        counts = 360.0 / (session.sens * M_YAW)
+        counts = 360.0 / (session.sens * self.yaw)
         self.click_hud.shot(hit, session, counts)
         if hit:
             self._pending_bursts.append((now + duration, Vec3(end)))
@@ -435,7 +477,7 @@ class RangeApp(ShowBase):
         hits = self._hits
         record_store.add_record("range", {
             "sens": round(self.sens, 4),
-            "counts360": round(360.0 / (self.sens * M_YAW), 2),
+            "counts360": round(360.0 / (self.sens * self.yaw), 2),
             "bullet_speed": round(self.bullet_speed, 1),
             "shots": shots,
             "hits": hits,
@@ -453,6 +495,8 @@ class RangeApp(ShowBase):
     # ---------- 点小球：输入事件 ----------
 
     def _on_click(self):
+        if self._menu_click():
+            return
         if self._stage == "click_setup":
             x, z = self._mouse_pos()
             hit = self.click_hud.hit_setup(x, z)
@@ -471,21 +515,115 @@ class RangeApp(ShowBase):
                 self._quit()
 
     def _on_enter(self):
+        if self._menu_open:
+            self._close_menu()
+            return
         if self._stage == "click_setup":
             self._begin_click_run()
         elif self._stage == "summary" and self.click_hud.has_button("retry"):
             self._enter_click_setup()
 
     def _on_right_click(self):
+        if self._menu_open:
+            return
         if self._stage == "summary":
             self._quit()
+
+    def _on_escape(self):
+        self._toggle_menu()
+
+    # ---------- Esc 菜单 ----------
+
+    def _toggle_menu(self):
+        if self._menu_open:
+            self._close_menu()
+        else:
+            self._open_menu()
+
+    def _set_crosshair_visible(self, visible):
+        if self.mode == "free":
+            self.hud.set_crosshair_visible(visible)
+        elif self.click_hud is not None:
+            self.click_hud.set_crosshair_visible(visible)
+
+    def _open_menu(self):
+        if self._menu_open:
+            return
+        self._menu_open = True
+        self._paused_at = time.perf_counter()
+        self.release_mouse()
+        self._set_crosshair_visible(False)
+        self.pause_menu.show()
+
+    def _close_menu(self):
+        if not self._menu_open:
+            return
+        now = time.perf_counter()
+        if self._paused_at is not None:
+            self._paused_total += now - self._paused_at
+            self._paused_at = None
+        self._menu_open = False
+        self.pause_menu.hide()
+        self._set_crosshair_visible(True)
+        if self._should_lock_mouse():
+            self._lock_mouse()
+
+    def _menu_click(self):
+        """菜单打开时吞掉点击并处理按钮；返回是否已消费这次点击。"""
+        if not self._menu_open:
+            return False
+        x, z = self._mouse_pos()
+        hit = self.pause_menu.hit(x, z)
+        if hit == "resume":
+            self._close_menu()
+        elif hit == "exit":
+            self._quit()
+        elif hit == "sens_down":
+            self._adjust_sens(-1, SENS_STEP_BUTTON)
+        elif hit == "sens_up":
+            self._adjust_sens(1, SENS_STEP_BUTTON)
+        return True
+
+    def _on_wheel(self, direction):
+        if self._menu_open:
+            self._adjust_sens(direction, SENS_STEP_WHEEL)
+
+    def _on_sens_key(self, direction):
+        if self._menu_open:
+            self._adjust_sens(direction, SENS_STEP_BUTTON)
+
+    def _adjust_sens(self, direction, step):
+        """菜单暂停时调灵敏度：按钮 / 左右方向键粗调，滚轮细调。"""
+        if not self._menu_open:
+            return
+        value = round(self.sens + direction * step, 2)
+        value = max(SENS_MIN, min(SENS_MAX, value))
+        if abs(value - self.sens) < 1e-9:
+            return
+        self.sens = value
+        self.pause_menu.set_sens(value, 360.0 / (value * self.yaw))
+        if self.mode == "free":
+            self._update_hud()
+            return
+        if (self.click_session is not None
+                and self._stage in ("click", "click_finish")):
+            self.click_session.sens = value
+        if self.click_hud is not None:
+            self.click_hud.update_sens(value)
+
+    def _update_menu_hover(self):
+        x, z = self._mouse_pos()
+        self.pause_menu.set_hover(self.pause_menu.hit(x, z))
 
     # ---------- 主循环 ----------
 
     def _tick(self, task):
         if self.mode == "click":
             return self._tick_click(task)
-        if (self._lock_enabled and not self._locked and
+        if self._menu_open:
+            self._update_menu_hover()
+            return task.cont
+        if (self._should_lock_mouse() and not self._locked and
                 self.win.getProperties().getForeground()):
             self._lock_mouse()
         self._poll_mouse()
@@ -505,9 +643,11 @@ class RangeApp(ShowBase):
         return task.cont
 
     def _tick_click(self, task):
+        if self._menu_open:
+            self._update_menu_hover()
+            return task.cont
         stage = self._stage
-        if (self._lock_enabled and not self._locked
-                and stage in ("click", "click_finish")
+        if (self._should_lock_mouse() and not self._locked
                 and self.win.getProperties().getForeground()):
             self._lock_mouse()
         dx, dy = self._poll_mouse()
@@ -562,7 +702,7 @@ class RangeApp(ShowBase):
         return task.cont
 
     def _update_hud(self):
-        counts = 360.0 / (self.sens * M_YAW)
+        counts = 360.0 / (self.sens * self.yaw)
         self.hud.set_stats(self.sens, counts, self.bullet_speed,
                            self._shots, self._hits, self._resolved)
 

@@ -49,24 +49,22 @@ BODY_TOP = 120
 PAGE_PAD = 34
 LEFT_COL_W = 470
 COL_GAP = 40
-TITLE_Y = 176
-DESC_Y = 190
-# 分类 → 项目：分类条、项目卡。标定入口的第一层是「分类 01 · 一次定位」，
-# 现有的灵敏度标定就是这一层里的第一个项目
-CATEGORY_Y = 228
-CARD_TOP = 240
-ITEM_Y = 266
-LABEL_Y = 296
-SENS_TOP = 306
+TITLE_Y = 168
+DESC_Y = 182
+# 标定入口左上：分类行（标签 + 下拉）→ 分隔线 → 起点输入与操作
+CATEGORY_TOP = 218
+CATEGORY_H = 32
+RULE_Y = 268
+ITEM_Y = 294
+LABEL_Y = 322
+SENS_TOP = 330
 INPUT_H = 46
 SENS_W = 220
-DPI_TOGGLE_Y = 356
-DPI_LABEL_Y = 394
-DPI_TOP = 404
+DPI_TOGGLE_Y = 380
 DPI_W = 160
 BTN_W = 200
-BTN_CLOSED_Y = 402
-BTN_OPEN_Y = 466
+BTN_CLOSED_Y = 422
+BTN_OPEN_Y = 442
 RANGE_BTN_Y = 252
 RANGE_BTN2_Y = 350
 RANGE_BTN_W = 360
@@ -81,8 +79,7 @@ RECORDS_CARD_H = 92
 RECORDS_CARD_GAP = 10
 RECORDS_PITCH = RECORDS_CARD_H + RECORDS_CARD_GAP
 RECORDS_BOTTOM_PAD = 34
-PANEL_TOP = 146
-PANEL_H = 316
+PANEL_TOP = 138
 RECENT_Y = 560
 # 首页公告板：右侧整列，内部可滚动
 BOARD_PAD = 24
@@ -270,7 +267,7 @@ class MainView(QWidget):
         self._game_select = DropdownSelect(
             self._home, self._game_items(),
             index=[game.key for game in games.GAMES].index(self._game.key),
-            width=190, height=28)
+            width=200, height=CATEGORY_H)
         self._game_select.changed.connect(self._set_game)
 
         self._sens_edit = self._make_edit("2.00")
@@ -354,11 +351,8 @@ class MainView(QWidget):
             "x0": x0,
             "right": right,
             "panel_x": panel_x,
-            "panel_w": max(260, right - panel_x),
             "btn_y": btn_y,
-            "hint_y": btn_y + INPUT_H + 28,
-            # 项目卡把整组控件框住：底边压在按钮下面 20px
-            "card_h": btn_y + INPUT_H + 20 - CARD_TOP,
+            "hint_y": btn_y + INPUT_H + 32,
         }
 
     def _layout_home(self):
@@ -373,9 +367,17 @@ class MainView(QWidget):
             widget.setGeometry(int(x - ox), int(y - oy), int(width), int(height))
 
         place(self._sens_edit, m["x0"], SENS_TOP, SENS_W, INPUT_H)
-        place(self._game_select, m["x0"] + 44, CATEGORY_Y - 21, 190, 28)
-        self._dpi_link.move(int(m["x0"] - ox), int(DPI_TOGGLE_Y - oy))
-        place(self._dpi_edit, m["x0"], DPI_TOP, DPI_W, INPUT_H)
+        # 分类标签与下拉同一行，下拉紧跟标签（中英文标签宽度不同）
+        caption_w = QFontMetrics(
+            ui_font(10, QFont.Weight.DemiBold, 1.6)).horizontalAdvance(tr("home.category"))
+        place(self._game_select, m["x0"] + caption_w + 12, CATEGORY_TOP, 200, CATEGORY_H)
+        # 收起时链接单独一行；展开时链接跟在 DPI 输入框右侧并垂直居中
+        link_x, link_y = m["x0"], DPI_TOGGLE_Y
+        if self._dpi_open:
+            link_x = m["x0"] + DPI_W + 14
+            link_y = DPI_TOGGLE_Y + (INPUT_H - self._dpi_link.height()) // 2
+        self._dpi_link.move(int(link_x - ox), int(link_y - oy))
+        place(self._dpi_edit, m["x0"], DPI_TOGGLE_Y, DPI_W, INPUT_H)
         place(self._start_btn, m["x0"], m["btn_y"], BTN_W, INPUT_H)
         if hasattr(self, "_range_page"):
             self._range_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
@@ -1144,24 +1146,16 @@ class MainView(QWidget):
         # 分类条：一行「分类」标签 + 一个下拉，全部类目竖着列在下拉里
         painter.setFont(ui_font(10, QFont.Weight.DemiBold, 1.6))
         painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QPointF(x0, CATEGORY_Y - 3), tr("home.category"))
+        painter.drawText(QPointF(x0, CATEGORY_TOP + CATEGORY_H / 2 + 4), tr("home.category"))
 
-        # 项目卡：整张卡是一个项目，选中态用左侧一道强调条表示
-        card = QRectF(x0 - 16, CARD_TOP, LEFT_COL_W + 16, m["card_h"])
+        # 分类与起点输入之间一条细线收住上半区，不用卡片框
         painter.setPen(QPen(QColor(theme.EDGE), 1))
-        painter.setBrush(QColor(255, 255, 255, 6))
-        painter.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(theme.ACCENT_HI))
-        painter.drawRoundedRect(
-            QRectF(card.left() + 1.0, ITEM_Y - 16.0, 2.0, 20.0), 1.0, 1.0)
+        painter.drawLine(QPointF(x0, RULE_Y), QPointF(x0 + LEFT_COL_W, RULE_Y))
+
         painter.setFont(ui_font(12, QFont.Weight.DemiBold, 0.4))
         painter.setPen(QColor(theme.TEXT))
         painter.drawText(QPointF(x0, ITEM_Y),
                          f"{tr('home.category_1')} · {tr('home.item_sens')}")
-        painter.setFont(ui_font(10))
-        painter.setPen(QColor(theme.ACCENT_HI))
-        painter.drawText(QPointF(x0 + 150, ITEM_Y), tr("home.current"))
 
         painter.setFont(ui_font(12, QFont.Weight.DemiBold))
         painter.setPen(QColor(theme.TEXT))
@@ -1175,11 +1169,6 @@ class MainView(QWidget):
             note = f"{note} · {counts:.0f} counts/360"
         painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28), note)
 
-        if self._dpi_open:
-            painter.setFont(ui_font(12, QFont.Weight.DemiBold))
-            painter.setPen(QColor(theme.TEXT))
-            painter.drawText(QPointF(x0, DPI_LABEL_Y), tr("home.dpi_label"))
-
         if self._notice_key:
             key = self._notice_key
             color = QColor(ERROR_COLOR if key.startswith("home.error") else theme.ACCENT_HI)
@@ -1191,7 +1180,7 @@ class MainView(QWidget):
         painter.setPen(color)
         painter.drawText(QPointF(x0, m["hint_y"]), text)
 
-        self._paint_baseline(painter, QRectF(m["panel_x"], PANEL_TOP, m["panel_w"], PANEL_H))
+        self._paint_baseline(painter, m)
 
         painter.setPen(QPen(QColor(theme.EDGE), 1))
         painter.drawLine(QPointF(x0, RECENT_Y), QPointF(right, RECENT_Y))
@@ -1204,26 +1193,22 @@ class MainView(QWidget):
         painter.setPen(QColor(theme.TEXT_DIM))
         painter.drawText(QPointF(x0, RECENT_Y + 58), tr("home.recent_empty"))
 
-    def _paint_baseline(self, painter, panel):
-        """右侧当前基准面板：读数 + 等价换算 + 上次标定。"""
-        painter.setPen(QPen(QColor(theme.EDGE), 1))
-        painter.setBrush(QColor(255, 255, 255, 4))
-        painter.drawRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
-
-        left = panel.left() + 26
-        right = panel.right() - 26
-        top = panel.top()
+    def _paint_baseline(self, painter, m):
+        """右侧当前基准：读数 + 等价换算 + 上次标定，用细线分隔、不套卡片。"""
+        left = m["panel_x"]
+        right = m["right"]
+        top = PANEL_TOP
         data = self._load_baseline()
         counts = data.get("counts") if data else None
         has_data = counts is not None
 
         painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
         painter.setPen(QColor(theme.ACCENT_HI))
-        painter.drawText(QPointF(left, top + 42), tr("home.baseline"))
+        painter.drawText(QPointF(left, top + 30), tr("home.baseline"))
 
         painter.setFont(ui_font(11))
         painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QRectF(left, top + 28, right - left, 18),
+        painter.drawText(QRectF(left, top + 16, right - left, 18),
                          Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                          tr("home.calibrated" if has_data else "home.uncalibrated"))
 
@@ -1231,18 +1216,19 @@ class MainView(QWidget):
         number_font = _mono_font(40, QFont.Weight.DemiBold)
         painter.setFont(number_font)
         painter.setPen(QColor(theme.TEXT if has_data else theme.TEXT_DIM))
-        number_base = top + 122
+        number_base = top + 108
         painter.drawText(QPointF(left, number_base), number_text)
         number_w = QFontMetrics(number_font).horizontalAdvance(number_text)
         painter.setFont(ui_font(12))
         painter.setPen(QColor(theme.TEXT_DIM))
         painter.drawText(QPointF(left + number_w + 10, number_base), tr("home.counts_unit"))
 
+        # 第一条分隔线与左列分类下的短线同高（RULE_Y）
         painter.setPen(QPen(QColor(theme.EDGE), 1))
-        painter.drawLine(QPointF(left, top + 152), QPointF(right, top + 152))
+        painter.drawLine(QPointF(left, top + 130), QPointF(right, top + 130))
 
         sens = data.get("sens") if data else None
-        self._paint_baseline_row(painter, left, right, top + 186,
+        self._paint_baseline_row(painter, left, right, top + 168,
                                  tr("home.equiv_sens"),
                                  _format_sens(sens) if sens is not None else "—",
                                  muted=sens is None)
@@ -1254,19 +1240,19 @@ class MainView(QWidget):
             cm_text, cm_muted = tr("home.cm360_need_dpi"), True
         else:
             cm_text, cm_muted = "—", True
-        self._paint_baseline_row(painter, left, right, top + 222,
+        self._paint_baseline_row(painter, left, right, top + 206,
                                  tr("home.cm360"), cm_text, muted=cm_muted)
 
         painter.setPen(QPen(QColor(theme.EDGE), 1))
-        painter.drawLine(QPointF(left, top + 246), QPointF(right, top + 246))
+        painter.drawLine(QPointF(left, top + 232), QPointF(right, top + 232))
 
         painter.setFont(ui_font(12))
         painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QPointF(left, top + 280), tr("home.last_calibration"))
+        painter.drawText(QPointF(left, top + 266), tr("home.last_calibration"))
         last = data.get("last") if data else None
         painter.setFont(_mono_font(12, QFont.Weight.DemiBold))
         painter.setPen(QColor(theme.TEXT_DIM if not last else theme.TEXT))
-        painter.drawText(QRectF(left, top + 264, right - left, 20),
+        painter.drawText(QRectF(left, top + 250, right - left, 20),
                          Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                          last or tr("home.no_record"))
 

@@ -168,7 +168,7 @@ class ClickHud:
     """点小球模式的全部 2D 界面：读数、准星、数量选择面板与结果汇总。"""
 
     def __init__(self, base, label_font, mono_font, ui_font, ui_is_cjk, lang,
-                 sens=2.0):
+                 sens=2.0, yaw=M_YAW):
         self._base = base
         self._lang = lang
         self._label_font = label_font
@@ -176,6 +176,7 @@ class ClickHud:
         self._ui_font = ui_font or label_font
         self._ui_is_cjk = bool(ui_is_cjk)
         self._sens = float(sens)
+        self._yaw = float(yaw) if yaw and yaw > 0 else M_YAW
         self._white = _white_texture()
         self._dot_tex = _dot_texture()
         self._aspect = base.getAspectRatio()
@@ -380,6 +381,14 @@ class ClickHud:
         self._cross_hot = hot
         self._refresh_crosshair(0.0)
 
+    def set_crosshair_visible(self, visible):
+        """打开菜单时隐藏准星，回到 3D 时恢复。"""
+        for node in (*self._outline, *self._bars, self._dot):
+            if visible:
+                node.show()
+            else:
+                node.hide()
+
     def hit_feedback(self, now):
         """命中时准星张开一下并转为强调色，随后收回。"""
         self._hit_at = now
@@ -440,6 +449,24 @@ class ClickHud:
         self._bar_fill.setPos(self._left + width * 0.5 * PX, 0.0,
                               self._y(BAR_Y))
         self._bar_fill.setScale(width * 0.5 * PX, 1.0, 2.0 * PX)
+
+    def update_sens(self, sens):
+        """菜单调试改灵敏度：同步开始面板的读数与灵敏度说明。"""
+        sens = float(sens)
+        self._sens = sens
+        self._setup_sens = sens
+        if not self._setup_enabled:
+            return
+        self._last_values = None
+        self._set_values((
+            _fmt_sens(sens),
+            f"{360.0 / (sens * self._yaw):.0f}",
+            f"00 / {self._total:02d}",
+            "0",
+            "0",
+            "--",
+        ))
+        self._refresh_setup()
 
     def start_run(self, total, sens, bullet_speed, counts_per_360):
         """开始一轮点小球：重置读数、进度条与提示。"""
@@ -529,7 +556,7 @@ class ClickHud:
         self._last_values = None
         self._set_values((
             _fmt_sens(sens),
-            f"{360.0 / (sens * M_YAW):.0f}",
+            f"{360.0 / (sens * self._yaw):.0f}",
             f"00 / {int(count):02d}",
             "0",
             "0",
@@ -843,7 +870,7 @@ class ClickHud:
         self._image((0.0, 0.0, ty(408)), (pw * 0.5 - 42.0 * PX, 1.0, 0.5 * PX),
                     EDGE, sort=_SUMMARY_SORT + 2)
 
-        counts = 360.0 / (click.sens * M_YAW)
+        counts = 360.0 / (click.sens * self._yaw)
         self._text(tr_text(self._lang, "summary_sens",
                            sens=_fmt_sens(click.sens),
                            counts=f"{counts:.0f}"),

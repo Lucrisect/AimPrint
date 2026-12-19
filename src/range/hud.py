@@ -15,6 +15,8 @@ from direct.gui.OnscreenImage import OnscreenImage
 from direct.gui.OnscreenText import OnscreenText
 from panda3d.core import PNMImage, SamplerState, TextNode, Texture, TransparencyAttrib
 
+from src.range.strings import text as tr_text
+
 REF_HEIGHT = 900.0
 PX = 2.0 / REF_HEIGHT
 
@@ -29,12 +31,12 @@ S_KICKER = 0.037
 S_LABEL = 0.029
 S_VALUE = 0.040
 S_STATUS = 0.030
-S_HINT_CJK = 0.032
-S_HINT_EN = 0.032
+S_HINT = 0.032
 
 MARGIN = 52.0
 ROW_YS = (106.0, 133.0, 160.0, 187.0, 214.0, 241.0)
-ROW_STATS = ("SENS", "COUNTS/360", "BULLET", "SHOTS", "HITS", "ACCURACY")
+ROW_KEYS = ("row_sens", "row_counts", "row_bullet", "row_shots", "row_hits",
+            "row_accuracy")
 
 # 准星（参考像素）
 GAP = 7.0
@@ -44,9 +46,6 @@ HIT_GAP = 13.0
 HIT_REACH = 26.0
 HIT_DURATION = 0.24
 CROSS_COLOR = (0.96, 0.94, 0.89)
-
-HINT_ZH = "左键 射击    ESC 退出"
-HINT_EN = "LMB  FIRE    ESC  EXIT"
 
 _DRAW_ORDER = 100  # 高于暗角后期（fixed, 80）
 
@@ -87,8 +86,12 @@ def _dot_texture():
 
 
 class RangeHud:
-    def __init__(self, base, label_font, mono_font, ui_font=None, ui_is_cjk=False):
+    def __init__(self, base, label_font, mono_font, ui_font=None,
+                 ui_is_cjk=False, lang="zh_CN"):
         self._base = base
+        self._lang = lang
+        self._ui_font = ui_font or label_font
+        self._ui_is_cjk = bool(ui_is_cjk)
         self._white = _white_texture()
         self._dot_tex = _dot_texture()
         aspect = base.getAspectRatio()
@@ -100,12 +103,13 @@ class RangeHud:
             return 1.0 - px * PX
 
         # ---------- 左上：标题、下划线、数据表 ----------
-        self._kicker = self._text(" ".join("AIMPRINT / RANGE"), left, y(58),
+        self._kicker = self._text(tr_text(lang, "free_kicker"), left, y(58),
                                   S_KICKER, ACCENT, label_font, TextNode.ALeft)
         self._image((left + 105.0 * PX, 0.0, y(72)), (105.0 * PX, 1.0, 0.5 * PX),
                     (ACCENT[0], ACCENT[1], ACCENT[2], 0.30))
-        for name, row_y in zip(ROW_STATS, ROW_YS):
-            self._text(name, left, y(row_y), S_LABEL, DIM, label_font, TextNode.ALeft)
+        for key, row_y in zip(ROW_KEYS, ROW_YS):
+            self._text(tr_text(lang, key), left, y(row_y), S_LABEL, DIM,
+                       label_font, TextNode.ALeft)
         self._value_x = left + 232.0 * PX
         self._values = [
             self._text("", self._value_x, y(row_y), S_VALUE, BONE, mono_font,
@@ -114,23 +118,24 @@ class RangeHud:
         ]
 
         # ---------- 右上：LIVE + 场馆信息 ----------
-        status = self._text("INDOOR RANGE · 60 M", right, y(58), S_STATUS, DIM,
-                            label_font, TextNode.ARight)
-        status_w = _text_width("INDOOR RANGE · 60 M", label_font, S_STATUS)
-        live_w = _text_width("L I V E", label_font, S_STATUS)
+        bay_text = tr_text(lang, "free_bay")
+        live_text = tr_text(lang, "free_live")
+        self._text(bay_text, right, y(58), S_STATUS, DIM,
+                   label_font, TextNode.ARight)
+        status_w = _text_width(bay_text, label_font, S_STATUS)
+        live_w = _text_width(live_text, label_font, S_STATUS)
         live_x = right - status_w - 26.0 * PX - live_w
-        self._text("L I V E", live_x, y(58), S_STATUS, BONE, label_font, TextNode.ALeft)
+        self._text(live_text, live_x, y(58), S_STATUS, BONE, label_font,
+                   TextNode.ALeft)
         dot_r = 3.5 * PX
         self._image((live_x - 14.0 * PX, 0.0, y(50)), (dot_r, 1.0, dot_r), ACCENT,
                     texture=self._dot_tex)
 
         # ---------- 底部提示 ----------
-        if ui_font is not None and ui_is_cjk:
-            hint_text, hint_font, hint_scale = HINT_ZH, ui_font, S_HINT_CJK
-        else:
-            hint_text, hint_font, hint_scale = HINT_EN, label_font, S_HINT_EN
-        self._hint = self._text(hint_text, left, y(REF_HEIGHT - 42.0),
-                                hint_scale, HINT, hint_font, TextNode.ALeft)
+        hint_font = self._ui_font if self._ui_is_cjk else label_font
+        self._hint = self._text(tr_text(lang, "hint"), left,
+                                y(REF_HEIGHT - 42.0), S_HINT, HINT,
+                                hint_font, TextNode.ALeft)
 
         # ---------- 准星：四条线段 + 中心点，深色描边垫底 ----------
         self._outline = [self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), INK)
@@ -202,6 +207,14 @@ class RangeHud:
         dot_half = 1.0 * PX
         self._dot.setPos(0.0, 0.0, 0.0)
         self._dot.setScale(dot_half, 1.0, dot_half)
+
+    def set_crosshair_visible(self, visible):
+        """打开菜单时隐藏准星，回到 3D 时恢复。"""
+        for node in (*self._outline, *self._bars, self._dot):
+            if visible:
+                node.show()
+            else:
+                node.hide()
 
     def hit_feedback(self, now):
         """命中时准星张开一下并转为强调色，随后收回。"""

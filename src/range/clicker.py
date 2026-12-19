@@ -233,11 +233,13 @@ def summarize_click(records, shots, total, start_time, end_time, sens):
 class ClickSession:
     """一次点小球检验：每帧喂鼠标增量，左键调用 shoot 结算命中或脱靶。"""
 
-    def __init__(self, count=DEFAULT_CLICK_COUNT, sens=2.0, rng=None):
+    def __init__(self, count=DEFAULT_CLICK_COUNT, sens=2.0, rng=None,
+                 yaw=M_YAW):
         if sens is None or not math.isfinite(sens) or sens <= 0:
             raise ValueError("sens must be a positive number")
         self.total = max(1, int(count))
         self.sens = float(sens)
+        self.yaw = float(yaw) if yaw and yaw > 0 else M_YAW
         self._rng = rng if rng is not None else random.Random()
         self.state = "idle"
         self.ball = None
@@ -317,7 +319,7 @@ class ClickSession:
 
     def _finish_ball(self, now):
         duration = max(0.0, float(now) - self._ball_spawn)
-        path_angle = self._ball_path * self.sens * M_YAW
+        path_angle = self._ball_path * self.sens * self.yaw
         directness = _clamp(self._ball_start_angle / path_angle
                             if path_angle > 0.0 else 0.0)
         reaction = (None if self._ball_first_move is None

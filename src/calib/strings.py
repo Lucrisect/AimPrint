@@ -77,6 +77,10 @@ TEXTS = {
         "setup_desc": "每组偏差超过 ±{tol}% 才调整；离散超过 ±{ci}% 提示重测。",
         "setup_start": "开始标定",
         "setup_hint": "点击档位切换 · Enter 开始标定",
+        "menu_title": "已暂停",
+        "menu_hint": "ESC 继续 · 点击按钮选择",
+        "menu_resume": "继续标定",
+        "menu_exit": "退出到主界面",
     },
     "en_US": {
         "kicker": "A I M P R I N T  /  C A L I B R A T I O N",
@@ -148,6 +152,10 @@ TEXTS = {
         "setup_desc": "Adjusts when a group is off by over ±{tol}%; flags spread above ±{ci}%.",
         "setup_start": "Start calibration",
         "setup_hint": "Click a tier to switch · Enter to start",
+        "menu_title": "Paused",
+        "menu_hint": "ESC to resume · click a button",
+        "menu_resume": "Resume Calibration",
+        "menu_exit": "Exit to Main",
     },
 }
 
