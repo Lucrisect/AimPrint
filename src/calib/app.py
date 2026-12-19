@@ -20,8 +20,10 @@ from src.calib.render import CalibRenderer
 from src.calib.scene import CalibScene
 from src.calib.session import (BALL_ANGLE_RADIUS, DEFAULT_PRESET, M_YAW,
                                PRESETS, CalibrationSession)
+from src.calib.strings import text as tr_text
 from src.core import calib_store, record_store
 from src.range.scene import CAMERA_POS, ViewModel
+from src.scene_menu import PauseMenu
 
 DEFAULT_SENS = 2.0
 DEFAULT_FOV = 90.0
@@ -59,6 +61,9 @@ class CalibApp(ShowBase):
         self._lang = lang
         self._lock_enabled = bool(lock_mouse)
         self._t0 = time.perf_counter()
+        self._paused_at = None
+        self._paused_total = 0.0
+        self._menu_open = False
         self._heading = 0.0
         self._pitch = 0.0
         self._locked = False
@@ -87,6 +92,9 @@ class CalibApp(ShowBase):
                             self._font_ui, self._lang,
                             self.sens, self.dpi, self.session.total_rounds,
                             yaw=self.yaw)
+        self.pause_menu = PauseMenu(
+            self, self._font_label, self._font_ui,
+            lambda key: tr_text(self._lang, key))
 
         self.accept("escape", self._on_escape)
         self.accept("enter", self._on_enter)
@@ -99,7 +107,10 @@ class CalibApp(ShowBase):
     # ---------- 初始化 ----------
 
     def _now(self):
-        return time.perf_counter()
+        # 菜单打开时暂停时钟：会话里的超时 / 停留判定不会把菜单时间算进去
+        if self._paused_at is not None:
+            return self._paused_at - self._paused_total
+        return time.perf_counter() - self._paused_total
 
     def _enter_setup(self):
         """准备首页：鼠标保持可见，先摆好第一轮的两个球作为背景。"""
@@ -192,7 +203,8 @@ class CalibApp(ShowBase):
         active = (bool(props.getOpen()) and bool(props.getForeground())
                   and not bool(props.getMinimized()))
         if (active and self._lock_enabled and not self._locked
-                and self._stage != "setup" and self.session.state != "done"):
+                and not self._menu_open and self._stage != "setup"
+                and self.session.state != "done"):
             self._lock_mouse()
         elif not active and self._locked:
             self.release_mouse()
@@ -231,6 +243,8 @@ class CalibApp(ShowBase):
         return float(watcher.getMouseX()) * aspect, float(watcher.getMouseY())
 
     def _on_click(self):
+        if self._menu_click():
+            return
         if self._stage == "setup":
             x, z = self._mouse_pos()
             hit = self.hud.hit_setup(x, z)
@@ -249,18 +263,69 @@ class CalibApp(ShowBase):
             self._quit()
 
     def _on_enter(self):
+        if self._menu_open:
+            self._close_menu()
+            return
         if self._stage == "setup":
             self._begin_calibration()
         elif self.session.state == "done" and self.hud.has_button("apply"):
             self._apply_and_quit()
 
     def _on_right_click(self):
+        if self._menu_open:
+            return
         if self.session.state == "done":
             self._quit()
 
     def _on_escape(self):
-        # 未完成时退出标定；汇总页按 ESC 等同“暂不设置”，不写标定值
-        self._quit()
+        self._toggle_menu()
+
+    # ---------- Esc 菜单 ----------
+
+    def _toggle_menu(self):
+        if self._menu_open:
+            self._close_menu()
+        else:
+            self._open_menu()
+
+    def _open_menu(self):
+        if self._menu_open:
+            return
+        self._menu_open = True
+        self._paused_at = time.perf_counter()
+        self.release_mouse()
+        self.hud.set_crosshair_visible(False)
+        self.pause_menu.show()
+
+    def _close_menu(self):
+        if not self._menu_open:
+            return
+        now = time.perf_counter()
+        if self._paused_at is not None:
+            self._paused_total += now - self._paused_at
+            self._paused_at = None
+        self._menu_open = False
+        self.pause_menu.hide()
+        self.hud.set_crosshair_visible(True)
+        if (self._lock_enabled and self._stage != "setup"
+                and self.session.state != "done"):
+            self._lock_mouse()
+
+    def _menu_click(self):
+        """菜单打开时吞掉点击并处理按钮；返回是否已消费这次点击。"""
+        if not self._menu_open:
+            return False
+        x, z = self._mouse_pos()
+        hit = self.pause_menu.hit(x, z)
+        if hit == "resume":
+            self._close_menu()
+        elif hit == "exit":
+            self._quit()
+        return True
+
+    def _update_menu_hover(self):
+        x, z = self._mouse_pos()
+        self.pause_menu.set_hover(self.pause_menu.hit(x, z))
 
     def _apply_and_quit(self):
         """汇总页确认：把建议值写为标定值，显示成功约 1 秒后退出。"""
@@ -293,6 +358,9 @@ class CalibApp(ShowBase):
     # ---------- 主循环 ----------
 
     def _tick(self, task):
+        if self._menu_open:
+            self._update_menu_hover()
+            return task.cont
         if (self._lock_enabled and not self._locked
                 and self._stage != "setup"
                 and self.session.state != "done"

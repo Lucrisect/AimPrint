@@ -203,6 +203,14 @@ class RangeHud:
         self._dot.setPos(0.0, 0.0, 0.0)
         self._dot.setScale(dot_half, 1.0, dot_half)
 
+    def set_crosshair_visible(self, visible):
+        """打开菜单时隐藏准星，回到 3D 时恢复。"""
+        for node in (*self._outline, *self._bars, self._dot):
+            if visible:
+                node.show()
+            else:
+                node.hide()
+
     def hit_feedback(self, now):
         """命中时准星张开一下并转为强调色，随后收回。"""
         self._hit_at = now

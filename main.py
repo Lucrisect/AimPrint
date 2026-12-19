@@ -66,14 +66,17 @@ def is_compiled():
     return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
 
-def range_command(sens, mode="free", lang="zh_CN"):
+def range_command(sens, mode="free", lang="zh_CN", game=None):
     """构造训练场进程：返回 (程序, 参数, 工作目录)。
 
     Nuitka 打包后 sys.executable 指向包内并不存在的 python.exe，直接启动会报
     “系统找不到指定的文件”；打包态要用当前 exe 本身（sys.argv[0]）。
-    mode 为 free（自由训练）或 click（点小球）；lang 决定点小球界面文案。
+    mode 为 free（自由训练）或 click（点小球）；lang 决定点小球界面文案；
+    game 为标定分类（游戏口径），决定视角与 counts/360 的换算。
     """
     args = ["--sens", f"{sens:.6g}", "--mode", mode, "--lang", lang]
+    if game:
+        args += ["--game", game]
     if is_compiled():
         return os.path.abspath(sys.argv[0]), ["--range"] + args, None
     root = os.path.dirname(os.path.abspath(__file__))
@@ -242,7 +245,8 @@ def main():
         if range_proc is not None and range_proc.state() != QProcess.ProcessState.NotRunning:
             return
         sens, _dpi = settings.load_calibration_start()
-        program, args, workdir = range_command(sens, mode, i18n.get_language())
+        game = settings.load_calibration_game()
+        program, args, workdir = range_command(sens, mode, i18n.get_language(), game)
         proc = QProcess(window)
         if workdir:
             proc.setWorkingDirectory(workdir)

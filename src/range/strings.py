@@ -50,6 +50,12 @@ TEXTS = {
         "summary_ask": "是否再来一轮？",
         "button_retry": "再来一次",
         "button_exit": "退出",
+        "menu_title": "已暂停",
+        "menu_hint": "ESC 继续 · 滚轮调节灵敏度 · 点击按钮选择",
+        "menu_resume": "继续训练",
+        "menu_exit": "退出到主界面",
+        "menu_sens": "灵敏度 {sens}",
+        "menu_counts": "counts/360 {counts}",
     },
     "en_US": {
         "kicker": "A I M P R I N T  /  C L I C K",
@@ -94,6 +100,12 @@ TEXTS = {
         "summary_ask": "Run another round?",
         "button_retry": "Retry",
         "button_exit": "Exit",
+        "menu_title": "Paused",
+        "menu_hint": "ESC to resume · scroll to adjust sensitivity · click a button",
+        "menu_resume": "Resume Training",
+        "menu_exit": "Exit to Main",
+        "menu_sens": "Sensitivity {sens}",
+        "menu_counts": "counts/360 {counts}",
     },
 }
 
