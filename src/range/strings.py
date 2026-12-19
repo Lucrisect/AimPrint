@@ -1,7 +1,7 @@
 """
 strings
-靶场「点小球」模式的中英文界面文案（不依赖 Qt，也不依赖主程序语言设置，
-由启动参数 --lang 决定）。
+靶场（自由训练 HUD 与点小球模式）的中英文界面文案（不依赖 Qt，也不依赖
+主程序语言设置，由启动参数 --lang 决定）。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -9,12 +9,16 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 TEXTS = {
     "zh_CN": {
         "kicker": "A I M P R I N T  /  C L I C K",
+        "free_kicker": "A I M P R I N T  /  R A N G E",
         "title": "点小球",
         "subtitle": "试打 {total} 颗 · 左键射击",
         "bay": "GRID BAY · CLICK",
+        "free_bay": "INDOOR RANGE · 60 M",
+        "free_live": "L I V E",
         "hint": "左键 射击    ESC 退出",
         "row_sens": "SENS",
         "row_counts": "COUNTS/360",
+        "row_bullet": "BULLET",
         "row_balls": "BALLS",
         "row_shots": "SHOTS",
         "row_hits": "HITS",
@@ -51,20 +55,24 @@ TEXTS = {
         "button_retry": "再来一次",
         "button_exit": "退出",
         "menu_title": "已暂停",
-        "menu_hint": "ESC 继续 · 滚轮调节灵敏度 · 点击按钮选择",
+        "menu_hint": "ESC 继续 · 点击按钮选择",
         "menu_resume": "继续训练",
         "menu_exit": "退出到主界面",
         "menu_sens": "灵敏度 {sens}",
-        "menu_counts": "counts/360 {counts}",
+        "menu_counts": "counts/360 {counts} · 滚轮 ±0.01 微调",
     },
     "en_US": {
         "kicker": "A I M P R I N T  /  C L I C K",
+        "free_kicker": "A I M P R I N T  /  R A N G E",
         "title": "Click Test",
         "subtitle": "{total} orbs · left click to shoot",
         "bay": "GRID BAY · CLICK",
+        "free_bay": "INDOOR RANGE · 60 M",
+        "free_live": "L I V E",
         "hint": "LMB  FIRE    ESC  EXIT",
         "row_sens": "SENS",
         "row_counts": "COUNTS/360",
+        "row_bullet": "BULLET",
         "row_balls": "BALLS",
         "row_shots": "SHOTS",
         "row_hits": "HITS",
@@ -101,11 +109,11 @@ TEXTS = {
         "button_retry": "Retry",
         "button_exit": "Exit",
         "menu_title": "Paused",
-        "menu_hint": "ESC to resume · scroll to adjust sensitivity · click a button",
+        "menu_hint": "ESC to resume · click a button",
         "menu_resume": "Resume Training",
         "menu_exit": "Exit to Main",
         "menu_sens": "Sensitivity {sens}",
-        "menu_counts": "counts/360 {counts}",
+        "menu_counts": "counts/360 {counts} · scroll ±0.01 fine-tune",
     },
 }
 

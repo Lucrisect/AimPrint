@@ -28,10 +28,11 @@ S_BUTTON = 0.032
 S_HINT = 0.026
 S_SENS = 0.044
 
-# 菜单调试可调的灵敏度范围与步长
+# 菜单调试可调的灵敏度范围；按钮粗调 0.5，滚轮细调 0.01
 SENS_MIN = 0.05
 SENS_MAX = 20.0
-SENS_STEP = 0.05
+SENS_STEP_BUTTON = 0.5
+SENS_STEP_WHEEL = 0.01
 
 BTN_PRIMARY = (0.84, 0.58, 0.36, 0.96)
 BTN_PRIMARY_HOVER = (0.98, 0.72, 0.48, 1.0)

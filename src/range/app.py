@@ -31,7 +31,8 @@ from src.range.hud import RangeHud
 from src.range.render import RangeRenderer
 from src.range.scene import CAMERA_POS, RangeScene, ViewModel
 from src.range.strings import text as range_text
-from src.scene_menu import (SENS_MAX, SENS_MIN, SENS_STEP, PauseMenu)
+from src.scene_menu import (SENS_MAX, SENS_MIN, SENS_STEP_BUTTON,
+                            SENS_STEP_WHEEL, PauseMenu)
 
 # 视角换算：θ(度) = counts × sens × yaw（yaw 取所选游戏档案）
 DEFAULT_SENS = 2.0
@@ -142,7 +143,7 @@ class RangeApp(ShowBase):
             self.scene.update(0.0)
             self.renderer = RangeRenderer(self, self.scene, self.viewmodel)
             self.hud = RangeHud(self, self._font_label, self._font_mono,
-                                self._font_ui, self._cjk_ok)
+                                self._font_ui, self._cjk_ok, self._lang)
         else:
             # 点小球用标定的方格房间，不是自由训练的靶场大厅
             self.scene = ClickScene(self.render, self.loader)
@@ -170,6 +171,8 @@ class RangeApp(ShowBase):
             self.accept("mouse3", self._on_right_click)
         self.accept("wheel_up", self._on_wheel, [1])
         self.accept("wheel_down", self._on_wheel, [-1])
+        self.accept("arrow_right", self._on_sens_key, [1])
+        self.accept("arrow_left", self._on_sens_key, [-1])
         self.accept("window-event", self._on_window_event)
         self.taskMgr.add(self._tick, "range-tick")
 
@@ -576,21 +579,25 @@ class RangeApp(ShowBase):
         elif hit == "exit":
             self._quit()
         elif hit == "sens_down":
-            self._adjust_sens(-1)
+            self._adjust_sens(-1, SENS_STEP_BUTTON)
         elif hit == "sens_up":
-            self._adjust_sens(1)
+            self._adjust_sens(1, SENS_STEP_BUTTON)
         return True
 
     def _on_wheel(self, direction):
         if self._menu_open:
-            self._adjust_sens(direction)
+            self._adjust_sens(direction, SENS_STEP_WHEEL)
 
-    def _adjust_sens(self, direction):
-        """菜单暂停时调灵敏度：同步读数、点小球面板与进行中的会话。"""
+    def _on_sens_key(self, direction):
+        if self._menu_open:
+            self._adjust_sens(direction, SENS_STEP_BUTTON)
+
+    def _adjust_sens(self, direction, step):
+        """菜单暂停时调灵敏度：按钮 / 左右方向键粗调，滚轮细调。"""
         if not self._menu_open:
             return
-        steps = round((self.sens + direction * SENS_STEP) / SENS_STEP)
-        value = round(max(SENS_MIN, min(SENS_MAX, steps * SENS_STEP)), 2)
+        value = round(self.sens + direction * step, 2)
+        value = max(SENS_MIN, min(SENS_MAX, value))
         if abs(value - self.sens) < 1e-9:
             return
         self.sens = value
