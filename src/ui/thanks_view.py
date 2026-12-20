@@ -17,9 +17,9 @@ from src.ui import theme
 from src.ui.settings_base import CONTENT_PAD, SettingsPage
 from src.ui.widgets import ui_font
 
-ENTRIES = (
-    ("thanks.models_label", "thanks.models", 116.0),
-    ("thanks.pistol_label", "thanks.pistol", 126.0),
+CARD_ROWS = (
+    ("thanks.models_label", "thanks.models"),
+    ("thanks.pistol_label", "thanks.pistol"),
 )
 
 GROUPS = (
@@ -38,7 +38,15 @@ TILE_MIN_W = 176.0
 GROUP_TITLE_H = 14.0
 GROUP_TITLE_GAP = 12.0
 GROUP_GAP = 24.0
-CARD_GAP = 16.0
+CARD_PAD_LEFT = 24.0
+CARD_PAD_RIGHT = 22.0
+CARD_PAD_TOP = 14.0
+CARD_PAD_BOTTOM = 14.0
+CARD_HEADER_H = 16.0
+CARD_HEADER_GAP = 10.0
+CARD_ROW_GAP = 6.0
+CARD_LABEL_GAP = 14.0
+CARD_FOOTER_GAP = 18.0
 SCROLL_STEP = 64.0
 
 WRAP_FLAGS = int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft |
@@ -128,13 +136,11 @@ class ThanksView(SettingsPage):
             })
             y += height + GROUP_GAP
 
-        cards = []
-        for label_key, body_key, height in ENTRIES:
-            cards.append({"label_key": label_key, "body_key": body_key,
-                          "top": y, "height": height})
-            y += height + CARD_GAP
+        card = self._build_card(x0, w)
+        card["top"] = y
+        y += card["height"]
 
-        footer_line_y = y + 8.0
+        footer_line_y = y + CARD_FOOTER_GAP
         footer_text_y = footer_line_y + 14.0
         footer_h = _wrapped_height(tr("thanks.footer"), ui_font(12), w)
         return {
@@ -144,11 +150,39 @@ class ThanksView(SettingsPage):
             "groups": groups,
             "cols": cols,
             "tile_w": tile_w,
-            "cards": cards,
+            "card": card,
             "footer_line_y": footer_line_y,
             "footer_text_y": footer_text_y,
             "footer_h": footer_h,
             "height": footer_text_y + footer_h + 24.0,
+        }
+
+    @staticmethod
+    def _build_card(x0, w):
+        """模型素材卡：标题 + 两行（模型 / 手枪）署名，高度按换行后的文字量计算。"""
+        label_font = ui_font(11, QFont.Weight.DemiBold, 0.6)
+        body_font = ui_font(12)
+        label_w = max(QFontMetrics(label_font).horizontalAdvance(tr(key))
+                      for key, _body in CARD_ROWS)
+        body_x = x0 + CARD_PAD_LEFT + label_w + CARD_LABEL_GAP
+        body_w = max(80.0, w - (CARD_PAD_LEFT + label_w + CARD_LABEL_GAP) - CARD_PAD_RIGHT)
+        rows = []
+        row_top = CARD_PAD_TOP + CARD_HEADER_H + CARD_HEADER_GAP
+        for label_key, body_key in CARD_ROWS:
+            height = _wrapped_height(tr(body_key), body_font, body_w)
+            rows.append({
+                "label_key": label_key,
+                "body_key": body_key,
+                "top": row_top,
+                "height": height,
+                "body_x": body_x,
+                "body_w": body_w,
+            })
+            row_top += height + CARD_ROW_GAP
+        return {
+            "rows": rows,
+            "label_w": label_w,
+            "height": row_top - CARD_ROW_GAP + CARD_PAD_BOTTOM,
         }
 
     # ---------- 绘制 ----------
@@ -187,8 +221,7 @@ class ThanksView(SettingsPage):
         for group in layout["groups"]:
             self._paint_group(painter, layout, group, viewport, origin_y)
 
-        for card in layout["cards"]:
-            self._paint_card(painter, x0, w, card)
+        self._paint_card(painter, layout)
 
         painter.setPen(QPen(QColor(theme.EDGE), 1))
         painter.drawLine(QPointF(x0, layout["footer_line_y"]),
@@ -298,8 +331,12 @@ class ThanksView(SettingsPage):
         else:
             painter.drawText(QPointF(text_left, cy + 4.5), name_text)
 
-    def _paint_card(self, painter, x0, w, card):
-        box = QRectF(x0, card["top"], w, card["height"])
+    def _paint_card(self, painter, layout):
+        x0 = layout["x0"]
+        w = layout["w"]
+        card = layout["card"]
+        top = card["top"]
+        box = QRectF(x0, top, w, card["height"])
         painter.setPen(QPen(QColor(theme.EDGE), 1))
         painter.setBrush(QColor(theme.PANEL))
         painter.drawRoundedRect(box, 12, 12)
@@ -307,17 +344,26 @@ class ThanksView(SettingsPage):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(theme.ACCENT))
         painter.drawRoundedRect(
-            QRectF(box.left() + 1, box.top() + 18, 2.5, 20), 1.2, 1.2)
+            QRectF(box.left() + 1, top + CARD_PAD_TOP + 1, 2.5, CARD_HEADER_H - 1),
+            1.2, 1.2)
         painter.setFont(ui_font(12, QFont.Weight.DemiBold, 0.6))
         painter.setPen(QColor(theme.ACCENT_HI))
-        painter.drawText(QPointF(box.left() + 24, box.top() + 34),
-                         tr(card["label_key"]))
+        painter.drawText(QPointF(x0 + CARD_PAD_LEFT, top + CARD_PAD_TOP + 12),
+                         tr("thanks.assets_label"))
 
-        painter.setFont(ui_font(12))
-        painter.setPen(QColor(theme.TEXT))
-        painter.drawText(QRectF(box.left() + 24, box.top() + 46,
-                                box.width() - 46, box.height() - 54),
-                         WRAP_FLAGS, tr(card["body_key"]))
+        label_font = ui_font(11, QFont.Weight.DemiBold, 0.6)
+        body_font = ui_font(12)
+        body_ascent = QFontMetrics(body_font).ascent()
+        for row in card["rows"]:
+            row_top = top + row["top"]
+            painter.setFont(label_font)
+            painter.setPen(QColor(theme.TEXT_DIM))
+            painter.drawText(QPointF(x0 + CARD_PAD_LEFT, row_top + body_ascent),
+                             tr(row["label_key"]))
+            painter.setFont(body_font)
+            painter.setPen(QColor(theme.TEXT))
+            painter.drawText(QRectF(row["body_x"], row_top, row["body_w"], row["height"]),
+                             WRAP_FLAGS, tr(row["body_key"]))
 
     def _paint_scrollbar(self, painter, area, layout, viewport, max_scroll):
         thumb_h = max(36.0, viewport.height() * viewport.height() / layout["height"])
