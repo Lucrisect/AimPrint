@@ -131,7 +131,7 @@ def main():
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
-    from src.core import announcement, i18n, paths, settings, updater
+    from src.core import announcement, collaborators, i18n, paths, settings, updater
     from src.ui.about_view import AboutView
     from src.ui.frame import PUSH_DURATION, ShellWindow
     from src.ui.main_view import MainView
@@ -306,6 +306,9 @@ def main():
         if page is None or page is source:
             return
         page.retranslate()
+        if key == "thanks":
+            # 只在进入致谢页时才拉取贡献者名单与头像
+            start_collaborators_fetch()
         # 设置内项目切换方向统一向左，左侧栏保持静止
         window.set_page(page, region=page.content_rect)
 
@@ -327,7 +330,7 @@ def main():
         lambda key: on_section_requested(thanks_view, key))
     settings_view.language_changed.connect(apply_language)
 
-    # 公告板：每次启动在后台拉取一次，界面上先显示本地缓存，结果回到主线程再刷新
+    # 公告板：启动时在后台拉取一次（5 分钟内不重复拉取），界面先显示本地缓存
     class _AnnouncementBridge(QObject):
         loaded = Signal(object)
 
@@ -335,10 +338,46 @@ def main():
     announce_bridge.loaded.connect(main_view.apply_announcement)
 
     def fetch_announcement():
+        settings.mark_fetch(settings.KEY_ANNOUNCEMENT_FETCH)
         announce_bridge.loaded.emit(announcement.refresh())
 
-    threading.Thread(target=fetch_announcement, daemon=True,
-                     name="aimprint-announcement").start()
+    if settings.can_fetch(settings.KEY_ANNOUNCEMENT_FETCH):
+        threading.Thread(target=fetch_announcement, daemon=True,
+                         name="aimprint-announcement").start()
+
+    # 致谢页贡献者名单：进入致谢页时才在后台拉取名单并补齐缺失头像，
+    # 界面先显示本地缓存；同一次拉取未结束时重复进入不会另起线程
+    class _CollaboratorsBridge(QObject):
+        loaded = Signal(object)
+        avatars = Signal()
+
+    collab_bridge = _CollaboratorsBridge()
+    collab_bridge.loaded.connect(thanks_view.set_collaborators)
+    collab_bridge.avatars.connect(thanks_view.refresh_avatars)
+    collab_fetching = False
+
+    def fetch_collaborators():
+        nonlocal collab_fetching
+        try:
+            people = collaborators.refresh()
+            collab_bridge.loaded.emit(people)
+            updated = False
+            for person in people:
+                if collaborators.ensure_avatar(person["url"]):
+                    updated = True
+            if updated:
+                collab_bridge.avatars.emit()
+        finally:
+            collab_fetching = False
+
+    def start_collaborators_fetch():
+        nonlocal collab_fetching
+        if collab_fetching or not settings.can_fetch(settings.KEY_COLLABORATORS_FETCH):
+            return
+        settings.mark_fetch(settings.KEY_COLLABORATORS_FETCH)
+        collab_fetching = True
+        threading.Thread(target=fetch_collaborators, daemon=True,
+                         name="aimprint-collaborators").start()
 
     splash.start()
 
