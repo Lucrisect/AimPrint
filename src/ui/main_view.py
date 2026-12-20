@@ -13,12 +13,12 @@ import math
 
 import config
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QElapsedTimer,
-                            QLocale, QPointF, QRectF, Qt, QTimer,
+                            QLocale, QPointF, QRectF, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
-from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
-                           QPainter, QPainterPath, QPen, QRadialGradient,
-                           QTextBlockFormat, QTextCharFormat, QTextCursor,
-                           QTextDocument)
+from PySide6.QtGui import (QColor, QDesktopServices, QDoubleValidator, QFont,
+                           QFontMetrics, QPainter, QPainterPath, QPen,
+                           QRadialGradient, QTextBlockFormat, QTextCharFormat,
+                           QTextCursor, QTextDocument)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
 from src.calib import games
@@ -93,7 +93,8 @@ HOME_INTRO_H = 64
 HOME_INTRO_LINE_Y = 362
 HOME_STEPS_TITLE_Y = 396
 HOME_STEP_TOP = 416
-HOME_STEP_PITCH = 76
+HOME_STEP_PITCH = 68
+HOME_STAR_Y = 620
 HOME_STEP_KEYS = (
     ("home.step1_title", "home.step1_desc"),
     ("home.step2_title", "home.step2_desc"),
@@ -261,12 +262,22 @@ class MainView(QWidget):
         self._last = 0.0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
+        self._build_home_page()
         self._build_home()
         self._build_range_page()
         self._build_records_page()
         self._build_convert_page()
 
     # ---------- 首屏控件 ----------
+
+    def _build_home_page(self):
+        """首页控件容器：点星按钮，与其余页面共用切换/入场显隐。"""
+        self._home_page = QWidget(self)
+        self._home_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._home_page.hide()
+        self._star_btn = RowButton(tr("home.star_github"), self._home_page,
+                                   arrow=True, star=True)
+        self._star_btn.clicked.connect(self._open_repo)
 
     def _build_home(self):
         """标定入口的输入控件：装进独立容器，便于随页面切换一起位移淡出。"""
@@ -401,6 +412,7 @@ class MainView(QWidget):
     def retranslate(self):
         self._dpi_link.setText(tr("home.dpi_hide" if self._dpi_open else "home.dpi_show"))
         self._start_btn.setText(tr("home.start"))
+        self._star_btn.setText(tr("home.star_github"))
         self._free_btn.setText(tr("range.mode_free"))
         self._click_btn.setText(tr("range.mode_click"))
         self._records_seg.setOptions(self._records_options())
@@ -431,6 +443,7 @@ class MainView(QWidget):
         if w <= 0 or h <= 0:
             return
         ox, oy = RAIL_W, BODY_TOP
+        self._home_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
         self._home.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
         m = self._home_metrics()
 
@@ -450,6 +463,9 @@ class MainView(QWidget):
         self._dpi_link.move(int(link_x - ox), int(link_y - oy))
         place(self._dpi_edit, m["x0"], DPI_TOGGLE_Y, DPI_W, INPUT_H)
         place(self._start_btn, m["x0"], m["btn_y"], BTN_W, INPUT_H)
+        star_w = QFontMetrics(ui_font(13, QFont.Weight.Medium)).horizontalAdvance(
+            tr("home.star_github")) + 86
+        place(self._star_btn, m["x0"], HOME_STAR_Y, star_w, INPUT_H)
         if hasattr(self, "_range_page"):
             self._range_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
             self._free_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN_Y - oy),
@@ -475,6 +491,10 @@ class MainView(QWidget):
             self._convert_dpi_link.move(int(link_x - ox), int(link_y - oy))
             place(self._convert_dpi_edit, m["x0"], DPI_TOGGLE_Y, DPI_W, INPUT_H)
         self._sync_home_state()
+
+    @staticmethod
+    def _open_repo():
+        QDesktopServices.openUrl(QUrl(config.APP_REPO_URL))
 
     def _toggle_dpi(self):
         self._dpi_open = not self._dpi_open
@@ -714,7 +734,11 @@ class MainView(QWidget):
     # ---------- 首屏显隐与动画 ----------
 
     def _page_widgets(self):
-        widgets = [(1, self._home)]
+        widgets = []
+        home = getattr(self, "_home_page", None)
+        if home is not None:
+            widgets.append((0, home))
+        widgets.append((1, self._home))
         page = getattr(self, "_range_page", None)
         if page is not None:
             widgets.append((2, page))

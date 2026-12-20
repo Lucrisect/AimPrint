@@ -5,9 +5,12 @@ widgets
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
+import math
+
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QPointF, QRectF,
                             Qt, QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter,
+                           QPainterPath, QPen)
 from PySide6.QtWidgets import QMenu, QWidget
 
 from src.ui import theme
@@ -33,13 +36,14 @@ class RowButton(QWidget):
     clicked = Signal()
 
     def __init__(self, text="", parent=None, *, arrow=False, check=False,
-                 accent=False, center=False):
+                 accent=False, center=False, star=False):
         super().__init__(parent)
         self._text = text
         self._arrow = arrow
         self._check = check
         self._accent = accent
         self._center = center
+        self._star = star
         self._selected = False
         self._hover = False
         self._pressed = False
@@ -106,16 +110,38 @@ class RowButton(QWidget):
         painter.setBrush(fill)
         painter.drawRoundedRect(rect, 10, 10)
 
+        left_pad = 18
+        if self._star:
+            star_color = (QColor(theme.TEXT_DIM) if not enabled else
+                          QColor(theme.ACCENT_HI if (self._hover or self._accent)
+                                 else theme.ACCENT))
+            cx, cy = rect.left() + 23.0, rect.center().y()
+            path = QPainterPath()
+            for index in range(10):
+                radius = 7.2 if index % 2 == 0 else 3.1
+                angle = -math.pi / 2 + index * math.pi / 5
+                point = QPointF(cx + math.cos(angle) * radius,
+                                cy + math.sin(angle) * radius)
+                if index == 0:
+                    path.moveTo(point)
+                else:
+                    path.lineTo(point)
+            path.closeSubpath()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(star_color)
+            painter.drawPath(path)
+            left_pad = 42
+
         font = _font(13, QFont.Weight.Medium)
         painter.setFont(font)
         painter.setPen(text_color)
         right_pad = 44 if (self._check or self._arrow) else 18
-        if self._center:
+        if self._center and not self._star:
             flags = Qt.AlignmentFlag.AlignCenter
             text_rect = QRectF(rect)
         else:
             flags = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-            text_rect = QRectF(rect.adjusted(18, 0, -right_pad, 0))
+            text_rect = QRectF(rect.adjusted(left_pad, 0, -right_pad, 0))
         painter.drawText(text_rect, flags, self._text)
 
         mid_y = rect.center().y()

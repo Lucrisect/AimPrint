@@ -18,6 +18,7 @@ from src.ui.settings_base import CONTENT_PAD, SettingsPage
 from src.ui.widgets import LinkButton, RowButton, ui_font
 
 ORG_URL = "https://github.com/Lucrisect"
+REPO_LINK_TEXT = "github.com/Lucrisect/AimPrint ↗"
 
 
 class _CheckBridge(QObject):
@@ -42,12 +43,20 @@ class AboutView(SettingsPage):
                                    weight=QFont.Weight.DemiBold)
         self.org_link.clicked.connect(self._open_org)
 
+        self.repo_link = LinkButton(REPO_LINK_TEXT, self, size=14,
+                                    weight=QFont.Weight.DemiBold)
+        self.repo_link.clicked.connect(self._open_repo)
+        self._repo_label_x = 0
+
         self.check_button = RowButton(tr("about.check_update"), self,
                                       accent=True, center=True)
         self.check_button.clicked.connect(self._check_update)
 
     def _open_org(self):
         QDesktopServices.openUrl(QUrl(ORG_URL))
+
+    def _open_repo(self):
+        QDesktopServices.openUrl(QUrl(config.APP_REPO_URL))
 
     def _set_status(self, key, accent=False, **kwargs):
         self._status_key = key
@@ -60,20 +69,25 @@ class AboutView(SettingsPage):
         self.check_button.setText(tr("about.check_update"))
         if not self.check_button.isEnabled():
             self.check_button.setText(tr("update.checking"))
-        self._layout_org_link()
+        self._layout_links()
 
-    def _layout_org_link(self):
-        """出品链接跟标签同行：按当前语言标签宽度定位。"""
+    def _layout_links(self):
+        """出品与仓库链接：出品跟在标签后，仓库靠右对齐。"""
         x0 = CONTENT_PAD + self.content_rect().left()
-        label_w = QFontMetrics(ui_font(11, QFont.Weight.DemiBold, 1.0)).horizontalAdvance(
-            tr("about.publisher"))
+        label_font = ui_font(11, QFont.Weight.DemiBold, 1.0)
+        label_w = QFontMetrics(label_font).horizontalAdvance(tr("about.publisher"))
         self.org_link.move(int(x0 + label_w + 18), 306)
+        right = self.content_rect().right() - CONTENT_PAD
+        repo_w = self.repo_link.width()
+        self.repo_link.move(int(right - repo_w), 306)
+        repo_label_w = QFontMetrics(label_font).horizontalAdvance(tr("about.repository"))
+        self._repo_label_x = int(right - repo_w - 12 - repo_label_w)
 
     def resizeEvent(self, event):
         h = self.height()
         x0 = CONTENT_PAD + self.content_rect().left()
         self.check_button.setGeometry(int(x0), h - 160, 170, 46)
-        self._layout_org_link()
+        self._layout_links()
         super().resizeEvent(event)
 
     def _check_update(self):
@@ -151,10 +165,12 @@ class AboutView(SettingsPage):
         painter.setPen(QPen(QColor(theme.EDGE), 1))
         painter.drawLine(QPointF(x0, 288), QPointF(right, 288))
 
-        # 出品：标签后跟可点击的组织链接
-        painter.setFont(ui_font(11, QFont.Weight.DemiBold, 1.0))
+        # 出品与仓库：同一行左右分列，标签后可点击
+        label_font = ui_font(11, QFont.Weight.DemiBold, 1.0)
+        painter.setFont(label_font)
         painter.setPen(QColor(theme.ACCENT_HI))
         painter.drawText(QPointF(x0, 324), tr("about.publisher"))
+        painter.drawText(QPointF(self._repo_label_x, 324), tr("about.repository"))
 
         # 特性列表
         painter.setFont(ui_font(11, QFont.Weight.DemiBold, 1.0))
