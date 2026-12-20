@@ -3,8 +3,8 @@ main_view
 主界面：左侧导航 + 内容区。首屏是首页（左侧预留，右侧公告板，读本地公告缓存），
 第二页是标定入口（起点灵敏度、当前基准、最近结果），第三页是靶场入口
 （进入独立运行的全屏 3D 射击场），第四页是训练记录
-（标定 / 靶场 / 点小球三类，读 ~/.aimprint/data/records.json），换算页暂为占位；
-进场时从镜头推近处落位。
+（标定 / 靶场 / 点小球三类，读 ~/.aimprint/data/records.json），第五页是换算
+（counts/360 与各游戏灵敏度双向换算）；进场时从镜头推近处落位。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -22,6 +22,7 @@ from PySide6.QtGui import (QColor, QDoubleValidator, QFont, QFontMetrics,
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLineEdit, QWidget
 
 from src.calib import games
+from src.convert import convert_counts, convert_sens
 from src.core import announcement, calib_store, record_store, settings
 from src.core.i18n import get_language, tr
 from src.ui import theme
@@ -98,6 +99,20 @@ HOME_STEP_KEYS = (
     ("home.step2_title", "home.step2_desc"),
     ("home.step3_title", "home.step3_desc"),
 )
+# 换算页：左列口径与数值输入，右列 counts/360 与 cm/360，底部四列排各游戏灵敏度
+CONVERT_COUNTS = "counts"
+CONVERT_RESULT_RULE_Y = PANEL_TOP + 146
+CONVERT_RESULT_Y = PANEL_TOP + 186
+CONVERT_HINT_Y = 444
+CONVERT_HINT_OPEN_Y = 468
+CONVERT_GAMES_RULE_Y = 488
+CONVERT_GAMES_TITLE_Y = 516
+CONVERT_GAMES_TOP = 528
+CONVERT_ROW_PITCH = 40
+CONVERT_ROW_BASELINE = 22
+CONVERT_COLS = 4
+CONVERT_COL_GAP = 24
+CONVERT_BOTTOM_PAD = 24
 ERROR_COLOR = "#d0654a"
 
 _INPUT_QSS = f"""
@@ -249,6 +264,7 @@ class MainView(QWidget):
         self._build_home()
         self._build_range_page()
         self._build_records_page()
+        self._build_convert_page()
 
     # ---------- 首屏控件 ----------
 
@@ -323,8 +339,56 @@ class MainView(QWidget):
         self._records_seg.changed.connect(self._on_records_category)
         self._layout_home()
 
-    def _make_edit(self, placeholder):
-        edit = QLineEdit(self._home)
+    def _build_convert_page(self):
+        """换算页：口径下拉、数值与 DPI 输入放进独立容器，结果和游戏表自绘。"""
+        self._convert_page = QWidget(self)
+        self._convert_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._convert_page.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._convert_page.hide()
+        self._convert_scroll = 0.0
+        self._convert_target = 0.0
+        self._convert_anim = None
+
+        start_sens, start_dpi = settings.load_calibration_start()
+        game = games.by_key(settings.load_calibration_game())
+        if start_sens is None or not (game.low <= start_sens <= game.high):
+            start_sens = game.default
+        baseline = self._load_baseline()
+        counts = baseline.get("counts") if baseline else None
+        # 有标定基准就从 counts/360 起步；还没标定就先用当前分类的起点灵敏度
+        if counts is not None and counts > 0:
+            self._convert_source = CONVERT_COUNTS
+            text = f"{counts:.0f}"
+        else:
+            self._convert_source = game.key
+            text = _format_sens(start_sens)
+        self._convert_dpi_open = start_dpi is not None
+
+        items = self._convert_source_items()
+        self._convert_source_select = DropdownSelect(
+            self._convert_page, items,
+            index=[key for key, _ in items].index(self._convert_source),
+            width=200, height=CATEGORY_H)
+        self._convert_source_select.changed.connect(self._set_convert_source)
+
+        self._convert_edit = self._make_edit("0.00", self._convert_page)
+        self._convert_edit.setText(text)
+        self._convert_edit.textEdited.connect(self._on_convert_edit)
+
+        self._convert_dpi_edit = self._make_edit("800", self._convert_page)
+        if start_dpi is not None:
+            self._convert_dpi_edit.setText(_format_dpi(start_dpi))
+        self._convert_dpi_edit.setVisible(self._convert_dpi_open)
+        self._convert_dpi_edit.textEdited.connect(self._on_convert_edit)
+
+        self._convert_dpi_link = LinkButton(
+            tr("home.dpi_hide" if self._convert_dpi_open else "home.dpi_show"),
+            self._convert_page, muted=True, size=12)
+        self._convert_dpi_link.clicked.connect(self._toggle_convert_dpi)
+        self._layout_home()
+
+    def _make_edit(self, placeholder, parent=None):
+        edit = QLineEdit(self._home if parent is None else parent)
         edit.setPlaceholderText(placeholder)
         edit.setStyleSheet(_INPUT_QSS)
         edit.setMaxLength(12)
@@ -340,6 +404,9 @@ class MainView(QWidget):
         self._free_btn.setText(tr("range.mode_free"))
         self._click_btn.setText(tr("range.mode_click"))
         self._records_seg.setOptions(self._records_options())
+        self._convert_source_select.set_items(self._convert_source_items())
+        self._convert_dpi_link.setText(
+            tr("home.dpi_hide" if self._convert_dpi_open else "home.dpi_show"))
         self._layout_home()
         self._invalidate_board()
         self._reset_scroll("_announcement")
@@ -394,6 +461,19 @@ class MainView(QWidget):
             self._records_seg.setGeometry(int(m["x0"] - ox),
                                           int(RECORDS_SEG_Y - oy),
                                           RECORDS_SEG_W, INPUT_H)
+        if hasattr(self, "_convert_page"):
+            self._convert_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
+            caption_w = QFontMetrics(
+                ui_font(10, QFont.Weight.DemiBold, 1.6)).horizontalAdvance(tr("convert.source"))
+            place(self._convert_source_select, m["x0"] + caption_w + 12, CATEGORY_TOP,
+                  200, CATEGORY_H)
+            place(self._convert_edit, m["x0"], SENS_TOP, SENS_W, INPUT_H)
+            link_x, link_y = m["x0"], DPI_TOGGLE_Y
+            if self._convert_dpi_open:
+                link_x = m["x0"] + DPI_W + 14
+                link_y = DPI_TOGGLE_Y + (INPUT_H - self._convert_dpi_link.height()) // 2
+            self._convert_dpi_link.move(int(link_x - ox), int(link_y - oy))
+            place(self._convert_dpi_edit, m["x0"], DPI_TOGGLE_Y, DPI_W, INPUT_H)
         self._sync_home_state()
 
     def _toggle_dpi(self):
@@ -558,6 +638,79 @@ class MainView(QWidget):
             print(f"[main] 保存标定起点失败：{error}")
         self._notice_key = "home.calib_applied"
 
+    # ---------- 换算页 ----------
+
+    def _convert_source_items(self):
+        return [(CONVERT_COUNTS, "counts/360")] + [(game.key, game.name)
+                                                   for game in games.GAMES]
+
+    def _convert_dpi_state(self):
+        """返回 (DPI 或 None, 是否合法)；未展开或留空视为合法且不填 DPI。"""
+        if not self._convert_dpi_open:
+            return None, True
+        text = self._convert_dpi_edit.text().strip()
+        if not text:
+            return None, True
+        try:
+            value = float(text)
+        except ValueError:
+            return None, False
+        if not math.isfinite(value) or value <= 0:
+            return None, False
+        return value, True
+
+    def _convert_state(self):
+        """按界面当前口径与输入算换算：返回 (结果或 None, 输入合法, DPI 合法)。"""
+        try:
+            value = float(self._convert_edit.text().strip())
+        except ValueError:
+            value = None
+        valid = value is not None and math.isfinite(value) and value > 0
+        dpi, dpi_ok = self._convert_dpi_state()
+        if not valid:
+            return None, False, dpi_ok
+        if self._convert_source == CONVERT_COUNTS:
+            return convert_counts(value, dpi), True, dpi_ok
+        return convert_sens(games.by_key(self._convert_source), value, dpi), True, dpi_ok
+
+    def _set_convert_source(self, key):
+        """切口径：保留同一物理灵敏度（同一 counts/360），把数值换成新口径下的写法。"""
+        if key == self._convert_source:
+            return
+        result, valid, _dpi_ok = self._convert_state()
+        counts = result.counts360 if valid and result is not None else None
+        self._convert_source = key if key == CONVERT_COUNTS else games.by_key(key).key
+        if counts is None:
+            counts = self._game.counts_per_360(self._game.default)
+        if self._convert_source == CONVERT_COUNTS:
+            text = f"{counts:.0f}"
+        else:
+            text = _format_sens(games.by_key(self._convert_source).sens_for_counts(counts))
+        self._convert_edit.setText(text)
+        self.update()
+
+    def _on_convert_edit(self, _text):
+        self.update()
+
+    def _toggle_convert_dpi(self):
+        self._convert_dpi_open = not self._convert_dpi_open
+        self._convert_dpi_link.setText(
+            tr("home.dpi_hide" if self._convert_dpi_open else "home.dpi_show"))
+        self._convert_dpi_edit.setVisible(self._convert_dpi_open)
+        self._layout_home()
+        self.update()
+
+    def _convert_max_scroll(self):
+        rows = (len(games.GAMES) + CONVERT_COLS - 1) // CONVERT_COLS
+        visible = max(0.0, self.height() - CONVERT_BOTTOM_PAD - CONVERT_GAMES_TOP)
+        return max(0.0, rows * CONVERT_ROW_PITCH - visible)
+
+    def _clamp_convert_scroll(self):
+        limit = self._convert_max_scroll()
+        self._stop_scroll_anim("_convert")
+        self._convert_scroll = max(0.0, min(self._convert_scroll, limit))
+        self._convert_target = self._convert_scroll
+
     # ---------- 首屏显隐与动画 ----------
 
     def _page_widgets(self):
@@ -568,6 +721,9 @@ class MainView(QWidget):
         records = getattr(self, "_records_page", None)
         if records is not None:
             widgets.append((3, records))
+        convert = getattr(self, "_convert_page", None)
+        if convert is not None:
+            widgets.append((4, convert))
         return widgets
 
     def _set_page_motion(self, widget, dx, dy, alpha):
@@ -924,7 +1080,7 @@ class MainView(QWidget):
         elif page == 3:
             self._paint_records(painter, area)
         else:
-            self._paint_pending(painter, area, page)
+            self._paint_convert(painter, area)
         painter.restore()
 
     # ---------- 首页：公告板 ----------
@@ -1523,26 +1679,151 @@ class MainView(QWidget):
                          Qt.AlignmentFlag.AlignCenter,
                          tr(f"records.empty_{kind}_desc"))
 
-    def _paint_pending(self, painter, area, page):
-        """换算导航页的占位内容，接入对应功能后替换。"""
-        title_key, desc_key = ("home.convert_pending_title",
-                               "home.convert_pending_desc")
-        center = area.center()
+    def _paint_convert(self, painter, area):
+        """换算页：左侧口径与数值输入，右侧 counts/360 与 cm/360，底部四列排各游戏灵敏度。"""
+        m = self._home_metrics()
+        x0, right, panel_x = m["x0"], m["right"], m["panel_x"]
 
-        painter.setFont(ui_font(15))
-        painter.setPen(QColor(theme.TEXT_DIM))
-        painter.drawText(QRectF(area.left(), center.y() - 26, area.width(), 24),
-                         Qt.AlignmentFlag.AlignCenter, tr(title_key))
+        painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, TITLE_Y), tr("convert.title"))
 
         painter.setFont(ui_font(12))
-        painter.setPen(QColor(93, 99, 109))
-        painter.drawText(QRectF(area.left(), center.y() + 2, area.width(), 22),
-                         Qt.AlignmentFlag.AlignCenter, tr(desc_key))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QRectF(x0, DESC_Y, panel_x - x0 - 32, 44),
+                         Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
+                         | Qt.AlignmentFlag.AlignTop, tr("convert.subtitle"))
 
-        painter.setPen(QPen(QColor(theme.ACCENT), 1.2))
-        half = 22
-        painter.drawLine(QPointF(center.x() - half, center.y() - 52),
-                         QPointF(center.x() + half, center.y() - 52))
+        # 口径行：标签 + 下拉（下拉由容器承载）
+        painter.setFont(ui_font(10, QFont.Weight.DemiBold, 1.6))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(x0, CATEGORY_TOP + CATEGORY_H / 2 + 4), tr("convert.source"))
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(x0, RULE_Y), QPointF(x0 + LEFT_COL_W, RULE_Y))
+
+        result, valid, dpi_ok = self._convert_state()
+        source = self._convert_source
+        if source == CONVERT_COUNTS:
+            label, note = "counts/360", tr("convert.note_counts")
+        else:
+            game = games.by_key(source)
+            label = f"{game.name} {tr('convert.sens_label')}"
+            note = game.note
+            if result is not None:
+                note = f"{note} · {result.counts360:.0f} counts/360"
+
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, LABEL_Y), label)
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_FAINT))
+        painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28), note)
+
+        if not valid:
+            color, hint = QColor(ERROR_COLOR), tr("convert.error_value")
+        elif not dpi_ok:
+            color, hint = QColor(ERROR_COLOR), tr("home.error_dpi")
+        else:
+            color, hint = QColor(theme.TEXT_FAINT), tr("convert.hint")
+        painter.setFont(ui_font(11))
+        painter.setPen(color)
+        hint_y = CONVERT_HINT_OPEN_Y if self._convert_dpi_open else CONVERT_HINT_Y
+        painter.drawText(QPointF(x0, hint_y), hint)
+
+        # 右列：通用基准 counts/360 与 cm/360
+        top = PANEL_TOP
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(panel_x, top + 30), tr("convert.result"))
+
+        number_text = f"{result.counts360:.0f}" if result is not None else "—"
+        number_font = _mono_font(44, QFont.Weight.DemiBold)
+        painter.setFont(number_font)
+        painter.setPen(QColor(theme.TEXT if result is not None else theme.TEXT_DIM))
+        number_base = top + 116
+        painter.drawText(QPointF(panel_x, number_base), number_text)
+        number_w = QFontMetrics(number_font).horizontalAdvance(number_text)
+        painter.setFont(ui_font(12))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(panel_x + number_w + 10, number_base),
+                         tr("home.counts_unit"))
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(panel_x, CONVERT_RESULT_RULE_Y),
+                         QPointF(right, CONVERT_RESULT_RULE_Y))
+
+        if result is None:
+            cm_text, cm_muted = "—", True
+        elif result.cm360 is not None:
+            cm_text, cm_muted = f"{result.cm360:.2f}", False
+        elif not dpi_ok:
+            cm_text, cm_muted = "—", True
+        else:
+            cm_text, cm_muted = tr("home.cm360_need_dpi"), True
+        self._paint_baseline_row(painter, panel_x, right, CONVERT_RESULT_Y,
+                                 tr("home.cm360"), cm_text, muted=cm_muted)
+
+        # 底部：各游戏灵敏度（四列一行，向下排；数量超出高度时可滚轮）
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(x0, CONVERT_GAMES_RULE_Y),
+                         QPointF(right, CONVERT_GAMES_RULE_Y))
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(x0, CONVERT_GAMES_TITLE_Y), tr("convert.games"))
+
+        visible_h = max(0.0, self.height() - CONVERT_BOTTOM_PAD - CONVERT_GAMES_TOP)
+        limit = self._convert_max_scroll()
+        self._convert_scroll = max(0.0, min(self._convert_scroll, limit))
+        self._convert_target = max(0.0, min(self._convert_target, limit))
+        col_w = (right - x0 - CONVERT_COL_GAP * (CONVERT_COLS - 1)) / CONVERT_COLS
+        values = result.values if result is not None else {}
+        source_key = None if source == CONVERT_COUNTS else source
+
+        painter.save()
+        painter.setClipRect(QRectF(x0, CONVERT_GAMES_TOP, right - x0, visible_h))
+        for index, game in enumerate(games.GAMES):
+            row, col = divmod(index, CONVERT_COLS)
+            row_top = (CONVERT_GAMES_TOP + row * CONVERT_ROW_PITCH
+                       - self._convert_scroll)
+            if row_top + CONVERT_ROW_PITCH <= CONVERT_GAMES_TOP:
+                continue
+            if row_top >= CONVERT_GAMES_TOP + visible_h:
+                break
+            cx = x0 + col * (col_w + CONVERT_COL_GAP)
+            baseline = row_top + CONVERT_ROW_BASELINE
+            active = game.key == source_key
+            value = values.get(game.key)
+
+            painter.setFont(ui_font(13, QFont.Weight.Medium if active
+                                    else QFont.Weight.Normal))
+            painter.setPen(QColor(theme.ACCENT_HI if active else theme.TEXT_DIM))
+            painter.drawText(QPointF(cx, baseline), game.name)
+
+            value_text = _format_sens(value) if value is not None else "—"
+            painter.setFont(_mono_font(15, QFont.Weight.DemiBold if active
+                                      else QFont.Weight.Medium))
+            value_w = QFontMetrics(painter.font()).horizontalAdvance(value_text)
+            if active:
+                color = QColor(theme.ACCENT_HI)
+            elif value is not None:
+                color = QColor(theme.TEXT)
+            else:
+                color = QColor(theme.TEXT_DIM)
+            painter.setPen(color)
+            painter.drawText(QPointF(cx + col_w - value_w, baseline), value_text)
+        painter.restore()
+
+        if limit > 0.0:
+            thumb_h = max(28.0, visible_h * visible_h / max(1.0, visible_h + limit))
+            travel = visible_h - thumb_h
+            thumb_top = CONVERT_GAMES_TOP + travel * self._convert_scroll / limit
+            x = right - 2
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 10))
+            painter.drawRoundedRect(QRectF(x, CONVERT_GAMES_TOP, 4, visible_h), 2, 2)
+            painter.setBrush(QColor(theme.EDGE_HI))
+            painter.drawRoundedRect(QRectF(x, thumb_top, 4, thumb_h), 2, 2)
 
     # ---------- 页面切换 ----------
 
@@ -1558,6 +1839,8 @@ class MainView(QWidget):
         if index == 3:
             self._records = record_store.load_records()
             self._clamp_records_scroll()
+        if index == 4:
+            self._clamp_convert_scroll()
         if self._switch_anim is not None:
             self._switch_anim.stop()
             self._switch_anim = None
@@ -1656,6 +1939,15 @@ class MainView(QWidget):
                 self._scroll_to("_records", target)
                 event.accept()
                 return
+        if self._active == 4 and self._switch_value is None:
+            limit = self._convert_max_scroll()
+            delta = event.angleDelta().y()
+            if limit > 0.0 and delta:
+                step = delta / 120.0 * CONVERT_ROW_PITCH
+                target = max(0.0, min(self._convert_target - step, limit))
+                self._scroll_to("_convert", target)
+                event.accept()
+                return
         super().wheelEvent(event)
 
     def leaveEvent(self, event):
@@ -1666,8 +1958,15 @@ class MainView(QWidget):
             self.update()
         super().leaveEvent(event)
 
+    def _blur_convert_edits(self):
+        focus = self.focusWidget()
+        if focus is self._convert_edit or focus is self._convert_dpi_edit:
+            self._convert_page.setFocus(Qt.FocusReason.MouseFocusReason)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._active == 4:
+                self._blur_convert_edits()
             pos = event.position()
             if self._settings_rect().contains(pos):
                 self.settings_requested.emit()
