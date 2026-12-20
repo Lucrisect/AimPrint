@@ -5,13 +5,14 @@ about_view
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
+import math
 import threading
 
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPen
 
 import config
-from src.core import updater
+from src.core import settings, updater
 from src.core.i18n import tr
 from src.ui import theme
 from src.ui.settings_base import CONTENT_PAD, SettingsPage
@@ -93,6 +94,11 @@ class AboutView(SettingsPage):
     def _check_update(self):
         if self._busy:
             return
+        left = settings.fetch_cooldown_left(settings.KEY_UPDATE_CHECK)
+        if left > 0:
+            self._set_status("update.cooldown", minutes=max(1, math.ceil(left / 60)))
+            return
+        settings.mark_fetch(settings.KEY_UPDATE_CHECK)
         self._busy = True
         self.check_button.setEnabled(False)
         self.check_button.setText(tr("update.checking"))

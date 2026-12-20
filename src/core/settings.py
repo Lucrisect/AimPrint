@@ -1,18 +1,28 @@
 """
 settings
-用户配置读写：~/.aimprint/config.ini。保存界面语言与标定起点（灵敏度、DPI）。
+用户配置读写：~/.aimprint/config.ini。保存界面语言、标定起点（灵敏度、DPI）与网络拉取时间。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
 import configparser
 import math
+import threading
+import time
 
 from src.core import i18n, paths
 
 SECTION = "general"
 KEY_LANGUAGE = "language"
 KEY_SKIP_INTRO = "skip_intro"
+
+# 网络拉取冷却：上次拉取时间写在 config.ini，跨重启也生效
+FETCH_COOLDOWN = 300.0
+KEY_ANNOUNCEMENT_FETCH = "announcement_fetch_at"
+KEY_COLLABORATORS_FETCH = "collaborators_fetch_at"
+KEY_UPDATE_CHECK = "update_check_at"
+
+_LOCK = threading.RLock()
 
 SECTION_CALIBRATION = "calibration"
 KEY_START_SENS = "start_sens"
@@ -31,6 +41,51 @@ def _read():
     return parser
 
 
+def _write(parser):
+    paths.ensure_dirs()
+    with open(paths.config_file(), "w", encoding="utf-8") as fh:
+        parser.write(fh, space_around_delimiters=False)
+
+
+def _fetch_at(parser, key):
+    """读取某操作的拉取时间戳（epoch 秒）；缺失或非法返回 None。"""
+    raw = parser.get(SECTION, key, fallback="").strip()
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def fetch_cooldown_left(key, now=None):
+    """该操作距可再次拉取还剩多少秒；0 表示可以拉取。"""
+    with _LOCK:
+        last = _fetch_at(_read(), key)
+    if last is None:
+        return 0.0
+    now = time.time() if now is None else now
+    elapsed = now - last
+    if elapsed < 0:
+        return 0.0
+    return max(0.0, FETCH_COOLDOWN - elapsed)
+
+
+def can_fetch(key, now=None):
+    """5 分钟冷却内返回 False。"""
+    return fetch_cooldown_left(key, now) <= 0.0
+
+
+def mark_fetch(key, now=None):
+    """把本次拉取时间写入 config.ini（保留其它配置项）。"""
+    stamp = time.time() if now is None else now
+    with _LOCK:
+        parser = _read()
+        if not parser.has_section(SECTION):
+            parser.add_section(SECTION)
+        parser.set(SECTION, key, f"{stamp:.3f}")
+        _write(parser)
+
+
 def load_language():
     """读取语言偏好；未配置或值非法时回退到跟随系统。"""
     parser = _read()
@@ -42,13 +97,12 @@ def save_language(lang):
     """写入语言偏好（system / zh_CN / en_US），保留文件里的其它项。"""
     if lang not in i18n.LANGUAGE_PREFERENCES:
         return False
-    parser = _read()
-    if not parser.has_section(SECTION):
-        parser.add_section(SECTION)
-    parser.set(SECTION, KEY_LANGUAGE, lang)
-    paths.ensure_dirs()
-    with open(paths.config_file(), "w", encoding="utf-8") as fh:
-        parser.write(fh, space_around_delimiters=False)
+    with _LOCK:
+        parser = _read()
+        if not parser.has_section(SECTION):
+            parser.add_section(SECTION)
+        parser.set(SECTION, KEY_LANGUAGE, lang)
+        _write(parser)
     return True
 
 
@@ -61,13 +115,12 @@ def load_skip_intro():
 
 def save_skip_intro(enabled):
     """写入“跳过载入动画”开关，保留文件里的其它项。"""
-    parser = _read()
-    if not parser.has_section(SECTION):
-        parser.add_section(SECTION)
-    parser.set(SECTION, KEY_SKIP_INTRO, "true" if enabled else "false")
-    paths.ensure_dirs()
-    with open(paths.config_file(), "w", encoding="utf-8") as fh:
-        parser.write(fh, space_around_delimiters=False)
+    with _LOCK:
+        parser = _read()
+        if not parser.has_section(SECTION):
+            parser.add_section(SECTION)
+        parser.set(SECTION, KEY_SKIP_INTRO, "true" if enabled else "false")
+        _write(parser)
     return True
 
 
@@ -105,20 +158,19 @@ def save_calibration_start(sens, dpi=None, game=None):
         return False
     if dpi is not None and _positive_float(dpi) is None:
         return False
-    parser = _read()
-    if not parser.has_section(SECTION_CALIBRATION):
-        parser.add_section(SECTION_CALIBRATION)
-    parser.set(SECTION_CALIBRATION, KEY_START_SENS, _format_number(float(sens)))
-    if dpi is None:
-        if parser.has_option(SECTION_CALIBRATION, KEY_DPI):
-            parser.remove_option(SECTION_CALIBRATION, KEY_DPI)
-    else:
-        parser.set(SECTION_CALIBRATION, KEY_DPI, _format_number(float(dpi)))
-    if game:
-        parser.set(SECTION_CALIBRATION, KEY_GAME, str(game))
-    paths.ensure_dirs()
-    with open(paths.config_file(), "w", encoding="utf-8") as fh:
-        parser.write(fh, space_around_delimiters=False)
+    with _LOCK:
+        parser = _read()
+        if not parser.has_section(SECTION_CALIBRATION):
+            parser.add_section(SECTION_CALIBRATION)
+        parser.set(SECTION_CALIBRATION, KEY_START_SENS, _format_number(float(sens)))
+        if dpi is None:
+            if parser.has_option(SECTION_CALIBRATION, KEY_DPI):
+                parser.remove_option(SECTION_CALIBRATION, KEY_DPI)
+        else:
+            parser.set(SECTION_CALIBRATION, KEY_DPI, _format_number(float(dpi)))
+        if game:
+            parser.set(SECTION_CALIBRATION, KEY_GAME, str(game))
+        _write(parser)
     return True
 
 
@@ -127,12 +179,11 @@ def ensure_config():
     path = paths.config_file()
     if not path.exists():
         save_language(load_language())
-    parser = _read()
-    if not parser.has_option(SECTION, KEY_SKIP_INTRO):
-        if not parser.has_section(SECTION):
-            parser.add_section(SECTION)
-        parser.set(SECTION, KEY_SKIP_INTRO, "false")
-        paths.ensure_dirs()
-        with open(path, "w", encoding="utf-8") as fh:
-            parser.write(fh, space_around_delimiters=False)
+    with _LOCK:
+        parser = _read()
+        if not parser.has_option(SECTION, KEY_SKIP_INTRO):
+            if not parser.has_section(SECTION):
+                parser.add_section(SECTION)
+            parser.set(SECTION, KEY_SKIP_INTRO, "false")
+            _write(parser)
     return path

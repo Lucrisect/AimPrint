@@ -330,7 +330,7 @@ def main():
         lambda key: on_section_requested(thanks_view, key))
     settings_view.language_changed.connect(apply_language)
 
-    # 公告板：每次启动在后台拉取一次，界面上先显示本地缓存，结果回到主线程再刷新
+    # 公告板：启动时在后台拉取一次（5 分钟内不重复拉取），界面先显示本地缓存
     class _AnnouncementBridge(QObject):
         loaded = Signal(object)
 
@@ -338,10 +338,12 @@ def main():
     announce_bridge.loaded.connect(main_view.apply_announcement)
 
     def fetch_announcement():
+        settings.mark_fetch(settings.KEY_ANNOUNCEMENT_FETCH)
         announce_bridge.loaded.emit(announcement.refresh())
 
-    threading.Thread(target=fetch_announcement, daemon=True,
-                     name="aimprint-announcement").start()
+    if settings.can_fetch(settings.KEY_ANNOUNCEMENT_FETCH):
+        threading.Thread(target=fetch_announcement, daemon=True,
+                         name="aimprint-announcement").start()
 
     # 致谢页贡献者名单：进入致谢页时才在后台拉取名单并补齐缺失头像，
     # 界面先显示本地缓存；同一次拉取未结束时重复进入不会另起线程
@@ -370,8 +372,9 @@ def main():
 
     def start_collaborators_fetch():
         nonlocal collab_fetching
-        if collab_fetching:
+        if collab_fetching or not settings.can_fetch(settings.KEY_COLLABORATORS_FETCH):
             return
+        settings.mark_fetch(settings.KEY_COLLABORATORS_FETCH)
         collab_fetching = True
         threading.Thread(target=fetch_collaborators, daemon=True,
                          name="aimprint-collaborators").start()
