@@ -4,7 +4,7 @@
 
 基于 12 轮 3D 跟转标定测出鼠标的 `counts/360` 与建议灵敏度，并在内置 3D 靶场的自由训练与点小球里检验这份手感，支持按同一口径换算 10 款游戏的灵敏度；全程离线运行，数据保存在本机。
 
-[简体中文](README.md) · [English](README.en.md) · [更新日志](CHANGELOG.md) · [产品需求](docs/PRD.md) · [GitHub](https://github.com/Lucrisect/AimPrint)
+[简体中文](README.md) · [English](README.en.md) · [更新日志](CHANGELOG.md) · [GitHub](https://github.com/Lucrisect/AimPrint)
 
 ![AimPrint 主界面](docs/readme/home-zh.webp)
 
@@ -111,7 +111,7 @@ src/core/             路径、配置、记录、公告、贡献者、更新、i
 src/scene_menu.py     3D 场景内共用的 Esc 暂停菜单
 assets/               GLB 模型、转换后的 BAM 与贴图
 build/                Nuitka 构建脚本与 Inno Setup 安装包脚本
-docs/                 PRD 与本 README 截图
+docs/                 README 界面截图
 ```
 
 ### 新增一款游戏

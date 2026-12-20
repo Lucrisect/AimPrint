@@ -4,7 +4,7 @@
 
 Built on a 12-round 3D tracking calibration, it measures your mouse's `counts/360` and suggests a sensitivity, lets you verify that feel in the built-in 3D range (Free Training and Click Test), and converts sensitivity across 10 games at the same scale — fully offline, with all data stored on your machine.
 
-[简体中文](README.md) · [English](README.en.md) · [Changelog](CHANGELOG.md) · [PRD](docs/PRD.md) · [GitHub](https://github.com/Lucrisect/AimPrint)
+[简体中文](README.md) · [English](README.en.md) · [Changelog](CHANGELOG.md) · [GitHub](https://github.com/Lucrisect/AimPrint)
 
 ![AimPrint home](docs/readme/home-en.webp)
 
@@ -111,7 +111,7 @@ src/core/             Paths, settings, records, announcements, collaborators, up
 src/scene_menu.py     Shared in-scene Esc pause menu
 assets/               GLB models, converted BAM files and textures
 build/                Nuitka build script and Inno Setup installer script
-docs/                 PRD and README screenshots
+docs/                 README screenshots
 ```
 
 ### Adding a game
