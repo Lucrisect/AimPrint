@@ -12,11 +12,14 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
 import math
+import os
+import random
 from dataclasses import dataclass
 
-from panda3d.core import (CardMaker, ColorBlendAttrib, Geom, GeomNode,
-                          GeomTriangles, GeomVertexData, GeomVertexFormat,
-                          GeomVertexWriter, Point3, TransparencyAttrib, Vec3)
+from panda3d.core import (AudioSound, CardMaker, ColorBlendAttrib, Filename,
+                          Geom, GeomNode, GeomTriangles, GeomVertexData,
+                          GeomVertexFormat, GeomVertexWriter, Point3,
+                          TransparencyAttrib, Vec3)
 
 from src.range import mesh, models
 
@@ -77,6 +80,12 @@ GUN_TINT = (1.0, 1.0, 1.0)
 MUZZLE_LOCAL = (-0.0003, -0.1395, 0.1476)
 KICK_DURATION = 0.18
 FLASH_DURATION = 0.062
+
+# 枪声：assets/range/sfx 下 4 个变体（不同种子与音高），每个变体载 2 个实例。
+# 连射时轮换空闲实例并微调播放速率与音量，声音互相重叠、不截断，也听不出重复。
+SHOT_SOUNDS = tuple(f"pistol_shot_{i}.wav" for i in range(1, 5))
+SHOT_VOICES = 2
+SHOT_VOLUME = 0.85
 
 
 @dataclass(frozen=True)
@@ -274,9 +283,43 @@ class ViewModel:
         self._flash_pos = self.gun.getMat(self.root).xformPoint(
             Point3(*MUZZLE_LOCAL))
         self._flash = self._make_flash()
+        self._sounds = self._load_sounds(loader)
+        self._next_sound = 0
         self._kick_at = -1.0
         self._flash_at = -1.0
         self.update(0.0)
+
+    def _load_sounds(self, loader):
+        folder = os.path.join(models.asset_dir(), "sfx")
+        sounds = []
+        for name in SHOT_SOUNDS:
+            path = os.path.join(folder, name)
+            for _ in range(SHOT_VOICES):
+                # 同一文件多次 loadSfx 得到各自独立的实例，重叠播放时互不打断
+                sound = loader.loadSfx(Filename.fromOsSpecific(path))
+                if sound is not None:
+                    sound.setVolume(SHOT_VOLUME)
+                    sounds.append(sound)
+        return sounds
+
+    def _play_shot(self):
+        if not self._sounds:
+            return
+        count = len(self._sounds)
+        index = -1
+        for step in range(count):
+            j = (self._next_sound + step) % count
+            if self._sounds[j].status() != AudioSound.PLAYING:
+                index = j
+                break
+        if index < 0:
+            # 连射快到 8 个实例都在播时，抢占最早开始的那个
+            index = self._next_sound
+        self._next_sound = (index + 1) % count
+        sound = self._sounds[index]
+        sound.setPlayRate(random.uniform(0.94, 1.06))
+        sound.setVolume(SHOT_VOLUME * random.uniform(0.9, 1.0))
+        sound.play()
 
     def _make_flash(self):
         card = CardMaker("muzzle-flash")
@@ -297,6 +340,7 @@ class ViewModel:
     def fire(self, now):
         self._kick_at = now
         self._flash_at = now
+        self._play_shot()
 
     def update(self, now):
         kick = 0.0

@@ -58,7 +58,7 @@ def configure_prc(windowed=False, offscreen=False, size=None):
 
     lines = [
         "window-title AimPrint Range",
-        "audio-library-name null",
+        "audio-library-name p3fmod_audio",
         "cursor-hidden 0",
         "sync-video 1",
         "framebuffer-multisample 1",
