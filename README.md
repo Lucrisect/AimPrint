@@ -1,5 +1,9 @@
 # AimPrint
 
+<div align="center">
+<img src="https://img.shields.io/badge/%E7%89%88%E6%9C%AC-R1.0.0.0-a4552e?style=flat-square&labelColor=3b3b3b" alt="版本"> <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2010%2F11-a4552e?style=flat-square&labelColor=3b3b3b" alt="平台"> <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0-a4552e?style=flat-square&labelColor=3b3b3b" alt="许可证"></a> <img src="https://img.shields.io/badge/%E6%8A%80%E6%9C%AF%E6%A0%88-Python%20%2F%20PySide6%20%2F%20Panda3D-a4552e?style=flat-square&labelColor=3b3b3b" alt="技术栈"> <img src="https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87%20%2F%20English-a4552e?style=flat-square&labelColor=3b3b3b" alt="语言">
+</div>
+
 **AimPrint 是一个面向游戏玩家的灵敏度定制测试软件。**
 
 基于 12 轮 3D 跟转标定测出鼠标的 `counts/360` 与建议灵敏度，并在内置 3D 靶场的自由训练与点小球里检验这份手感，支持按同一口径换算 10 款游戏的灵敏度；全程离线运行，数据保存在本机。
