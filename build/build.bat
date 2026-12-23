@@ -28,6 +28,8 @@ if "%P3DIR%"=="" (
 set "P3DATA="
 if exist "%P3DIR%\etc" set P3DATA=--include-data-dir="%P3DIR%\etc=panda3d/etc"
 if exist "%P3DIR%\models" set P3DATA=%P3DATA% --include-data-dir="%P3DIR%\models=panda3d/models"
+if exist "%P3DIR%\libp3fmod_audio.dll" set P3DATA=%P3DATA% --include-data-files="%P3DIR%\libp3fmod_audio.dll=libp3fmod_audio.dll"
+if exist "%P3DIR%\fmodex64.dll" set P3DATA=%P3DATA% --include-data-files="%P3DIR%\fmodex64.dll=fmodex64.dll"
 
 echo Version   : %APPVER%
 echo Publisher : %APPAUTHOR% (%APPCOPYRIGHT%)

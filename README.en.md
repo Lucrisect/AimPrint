@@ -1,5 +1,9 @@
 # AimPrint
 
+<div align="center">
+<img src="https://img.shields.io/badge/Version-R1.0.0.0-a4552e?style=flat-square&labelColor=3b3b3b" alt="Version"> <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-a4552e?style=flat-square&labelColor=3b3b3b" alt="Platform"> <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-a4552e?style=flat-square&labelColor=3b3b3b" alt="License"></a> <img src="https://img.shields.io/badge/Stack-Python%20%2F%20PySide6%20%2F%20Panda3D-a4552e?style=flat-square&labelColor=3b3b3b" alt="Stack"> <img src="https://img.shields.io/badge/Languages-%E4%B8%AD%E6%96%87%20%2F%20English-a4552e?style=flat-square&labelColor=3b3b3b" alt="Languages">
+</div>
+
 **AimPrint is custom mouse sensitivity testing software for gamers.**
 
 Built on a 12-round 3D tracking calibration, it measures your mouse's `counts/360` and suggests a sensitivity, lets you verify that feel in the built-in 3D range (Free Training and Click Test), and converts sensitivity across 10 games at the same scale — fully offline, with all data stored on your machine.
