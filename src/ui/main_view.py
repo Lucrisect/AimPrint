@@ -13,7 +13,7 @@ import math
 
 import config
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QElapsedTimer,
-                            QLocale, QPointF, QRectF, Qt, QTimer, QUrl,
+                            QEvent, QLocale, QPointF, QRectF, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QDoubleValidator, QFont,
                            QFontMetrics, QPainter, QPainterPath, QPen,
@@ -369,6 +369,10 @@ class MainView(QWidget):
         """记录页：标定 / 靶场 / 点小球三个分类用分段控件切换，列表自绘。"""
         self._records_page = QWidget(self)
         self._records_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # 列表自绘在主界面上，但光标下的实际控件是这个铺满内容区的容器，
+        # 必须由它跟踪并转交鼠标位置，删除叉号的悬停态才会生效
+        self._records_page.setMouseTracking(True)
+        self._records_page.installEventFilter(self)
         self._records_page.hide()
         self._records = []
         self._records_cat = "calibration"
@@ -1869,15 +1873,16 @@ class MainView(QWidget):
         if can_delete:
             box = self._record_delete_rect(rect)
             center = box.center()
-            color = QColor(ERROR_COLOR if delete_hover else theme.TEXT_FAINT)
+            color = (QColor(ERROR_COLOR).lighter(126) if delete_hover
+                     else QColor(theme.TEXT_FAINT))
             if delete_hover:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(208, 101, 74, 26))
-                painter.drawRoundedRect(box, 8, 8)
-            pen = QPen(color, 1.6)
+                painter.setPen(QPen(QColor(208, 101, 74, 130), 1.0))
+                painter.setBrush(QColor(208, 101, 74, 42))
+                painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+            pen = QPen(color, 2.2 if delete_hover else 1.6)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
-            arm = 4.5
+            arm = 5.0 if delete_hover else 4.5
             painter.drawLine(QPointF(center.x() - arm, center.y() - arm),
                              QPointF(center.x() + arm, center.y() + arm))
             painter.drawLine(QPointF(center.x() - arm, center.y() + arm),
@@ -2112,22 +2117,40 @@ class MainView(QWidget):
 
     # ---------- 鼠标交互 ----------
 
+    def _update_hover(self, pos):
+        """按主界面坐标刷新导航 / 设置 / 删除叉号的悬停态；pos 为 None 表示离场。"""
+        nav = self._nav_at(pos) if pos is not None else -1
+        hover = pos is not None and self._settings_rect().contains(pos)
+        del_hover = self._record_delete_at(pos) if pos is not None else None
+        if (nav == self._hover_nav and hover == self._hover_settings
+                and del_hover == self._records_del_index):
+            return
+        self._hover_nav = nav
+        self._hover_settings = hover
+        self._records_del_index = del_hover
+        interactive = (hover or del_hover is not None
+                       or (nav >= 0 and nav != self._active))
+        cursor = (Qt.CursorShape.PointingHandCursor if interactive
+                  else Qt.CursorShape.ArrowCursor)
+        self.setCursor(cursor)
+        records = getattr(self, "_records_page", None)
+        if records is not None:
+            records.setCursor(cursor)
+        self.update()
+
     def mouseMoveEvent(self, event):
-        pos = event.position()
-        nav = self._nav_at(pos)
-        hover = self._settings_rect().contains(pos)
-        del_hover = self._record_delete_at(pos)
-        if (nav != self._hover_nav or hover != self._hover_settings
-                or del_hover != self._records_del_index):
-            self._hover_nav = nav
-            self._hover_settings = hover
-            self._records_del_index = del_hover
-            interactive = (hover or del_hover is not None
-                           or (nav >= 0 and nav != self._active))
-            self.setCursor(Qt.CursorShape.PointingHandCursor if interactive
-                           else Qt.CursorShape.ArrowCursor)
-            self.update()
+        self._update_hover(event.position())
         super().mouseMoveEvent(event)
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_records_page", None):
+            kind = event.type()
+            if kind == QEvent.Type.MouseMove:
+                local = event.position().toPoint()
+                self._update_hover(QPointF(self._records_page.mapTo(self, local)))
+            elif kind == QEvent.Type.Leave:
+                self._update_hover(None)
+        return super().eventFilter(obj, event)
 
     def _stop_scroll_anim(self, prefix):
         anim = getattr(self, prefix + "_anim", None)
@@ -2199,13 +2222,7 @@ class MainView(QWidget):
         super().wheelEvent(event)
 
     def leaveEvent(self, event):
-        if (self._hover_settings or self._hover_nav != -1
-                or self._records_del_index is not None):
-            self._hover_settings = False
-            self._hover_nav = -1
-            self._records_del_index = None
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-            self.update()
+        self._update_hover(None)
         super().leaveEvent(event)
 
     def _blur_convert_edits(self):
