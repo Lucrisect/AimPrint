@@ -111,6 +111,13 @@ class ClickScene(CalibScene):
         self._ball["root"].show()
         self._apply_click_pose(0.0)
 
+    def move_click_ball(self, yaw_deg, pitch_deg):
+        """移动已显示的小球（跟枪模式逐帧更新），不重置命中高亮与弹跳。"""
+        if not self._ball_visible:
+            self._ball_visible = True
+            self._ball["root"].show()
+        self._ball["root"].setPos(click_ball_position(yaw_deg, pitch_deg))
+
     def hide_click_ball(self):
         self._ball_visible = False
         self._ball_hot = False

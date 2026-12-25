@@ -11,7 +11,9 @@ import math
 
 from direct.gui.OnscreenImage import OnscreenImage
 from direct.gui.OnscreenText import OnscreenText
-from panda3d.core import PNMImage, SamplerState, TextNode, Texture, TransparencyAttrib
+from panda3d.core import (Geom, GeomNode, GeomTriangles, GeomVertexData,
+                          GeomVertexFormat, GeomVertexWriter, PNMImage,
+                          SamplerState, TextNode, Texture, TransparencyAttrib)
 
 from src.range.clicker import CLICK_TIERS, DEFAULT_CLICK_COUNT, M_YAW
 from src.range.hud import (ACCENT, BONE, CROSS_COLOR, DIM, GAP, HINT, INK,
@@ -49,6 +51,11 @@ BAR_W = 260.0
 MARGIN = 52.0
 _DRAW_ORDER = 100
 _SUMMARY_SORT = 200
+# 汇总面板左列分隔线半宽（参考像素）与雷达图数据层配色
+SUMMARY_LEFT_HALF = 190.0 * PX
+RADAR_GRID = (1.0, 1.0, 1.0, 0.13)
+RADAR_FILL = (ACCENT[0], ACCENT[1], ACCENT[2], 0.20)
+RADAR_LINE = (0.98, 0.72, 0.48, 0.95)
 
 HIT_DURATION = 0.24
 HIT_GAP = 13.0
@@ -162,6 +169,59 @@ def _text_width(content, font, scale):
     node.setFont(font)
     node.setText(content)
     return node.getWidth() * scale
+
+
+class _Triangles:
+    """收集 2D 三角形，生成一块单色半透明几何；用于汇总面板的雷达图。"""
+
+    def __init__(self):
+        self._verts = []
+        self._tris = []
+
+    def add_triangle(self, a, b, c):
+        base = len(self._verts)
+        self._verts.extend((a, b, c))
+        self._tris.append((base, base + 1, base + 2))
+
+    def add_quad(self, a, b, c, d):
+        base = len(self._verts)
+        self._verts.extend((a, b, c, d))
+        self._tris.extend(((base, base + 1, base + 2),
+                           (base, base + 2, base + 3)))
+
+    def add_segment(self, a, b, width):
+        """把线段 a-b 展开成半线宽矩形，线宽以 aspect2d 单位计。"""
+        dx, dz = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dz)
+        if length <= 1e-9:
+            return
+        nx, nz = -dz / length * width * 0.5, dx / length * width * 0.5
+        self.add_quad((a[0] + nx, a[1] + nz), (b[0] + nx, b[1] + nz),
+                      (b[0] - nx, b[1] - nz), (a[0] - nx, a[1] - nz))
+
+    def build(self, parent, color, sort):
+        vdata = GeomVertexData("radar", GeomVertexFormat.getV3(),
+                               Geom.UHStatic)
+        vdata.setNumRows(len(self._verts))
+        writer = GeomVertexWriter(vdata, "vertex")
+        for x, z in self._verts:
+            writer.addData3f(x, 0.0, z)
+        triangles = GeomTriangles(Geom.UHStatic)
+        for i, j, k in self._tris:
+            triangles.addVertices(i, j, k)
+        geom = Geom(vdata)
+        geom.addPrimitive(triangles)
+        node = GeomNode("radar-shape")
+        node.addGeom(geom)
+        path = parent.attachNewNode(node)
+        path.setTwoSided(True)
+        path.setDepthTest(False)
+        path.setDepthWrite(False)
+        path.setTransparency(TransparencyAttrib.MAlpha)
+        path.setColor(*color)
+        path.setBin("fixed", sort)
+        path.setLightOff()
+        return path
 
 
 class ClickHud:
@@ -551,6 +611,7 @@ class ClickHud:
 
     def show_setup(self, count, sens):
         """开始前的数量选择面板：15 / 35 / 50 颗。"""
+        self._clear_summary()
         self._clear_setup()
         if count not in CLICK_TIERS:
             count = DEFAULT_CLICK_COUNT
@@ -807,7 +868,7 @@ class ClickHud:
             self._collect_summary = False
 
     def _build_summary(self, click):
-        pw_px = 680.0
+        pw_px = 900.0
         ph_px = 600.0
         pw = pw_px * PX
         ph = ph_px * PX
@@ -835,33 +896,38 @@ class ClickHud:
             return top - px * PX
 
         order = _SUMMARY_SORT + 10
+        left_cx = -215.0 * PX
+        right_cx = 215.0 * PX
+
         self._text(tr_text(self._lang, "summary_kicker"), 0.0, ty(40),
                    S_SUM_KICKER, ACCENT, self._label_font, TextNode.ACenter,
                    draw_order=order)
         self._text(tr_text(self._lang, "summary_title"), 0.0, ty(86),
                    S_SUM_TITLE, BONE, self._ui_font, TextNode.ACenter,
                    draw_order=order)
-        self._text(tr_text(self._lang, "summary_label"), 0.0, ty(126),
+
+        # ----- 左列：适配百分比、关键读数与灵敏度 -----
+        self._text(tr_text(self._lang, "summary_label"), left_cx, ty(130),
                    S_SUM_LABEL, DIM, self._ui_font, TextNode.ACenter,
                    draw_order=order)
-
         fit_color = ACCENT if click.verdict in ("excellent", "good") else BONE
-        self._text(f"{click.fit_pct:.0f}%", 0.0, ty(196), S_SUM_FIT,
+        self._text(f"{click.fit_pct:.0f}%", left_cx, ty(196), S_SUM_FIT,
                    fit_color, self._mono_font, TextNode.ACenter,
                    draw_order=order)
         self._text(tr_text(self._lang, f"summary_verdict_{click.verdict}"),
-                   0.0, ty(232), S_SUM_DESC, DIM, self._ui_font,
+                   left_cx, ty(232), S_SUM_DESC, DIM, self._ui_font,
                    TextNode.ACenter, draw_order=order)
-
-        self._image((0.0, 0.0, ty(258)), (pw * 0.5 - 42.0 * PX, 1.0, 0.5 * PX),
+        self._image((left_cx, 0.0, ty(258)),
+                    (SUMMARY_LEFT_HALF, 1.0, 0.5 * PX),
                     EDGE, sort=_SUMMARY_SORT + 2)
 
         acc = f"{click.accuracy * 100.0:.1f}"
         cols = (
-            (-190.0 * PX, tr_text(self._lang, "summary_col_cleared"),
+            (left_cx - 128.0 * PX, tr_text(self._lang, "summary_col_cleared"),
              f"{click.hits} / {click.balls}"),
-            (0.0, tr_text(self._lang, "summary_col_shots"), f"{click.shots}"),
-            (190.0 * PX, tr_text(self._lang, "summary_col_accuracy"),
+            (left_cx, tr_text(self._lang, "summary_col_shots"),
+             f"{click.shots}"),
+            (left_cx + 128.0 * PX, tr_text(self._lang, "summary_col_accuracy"),
              f"{acc}%"),
         )
         for cx, label, value in cols:
@@ -875,10 +941,11 @@ class ClickHud:
         pace = f"{click.pace_score * 100.0:.0f}"
         self._text(tr_text(self._lang, "summary_line", one=one, path=path,
                            pace=pace, avg=click.avg_time),
-                   0.0, ty(382), S_SUM_SMALL, DIM, self._ui_font,
+                   left_cx, ty(382), S_SUM_SMALL, DIM, self._ui_font,
                    TextNode.ACenter, draw_order=order)
 
-        self._image((0.0, 0.0, ty(408)), (pw * 0.5 - 42.0 * PX, 1.0, 0.5 * PX),
+        self._image((left_cx, 0.0, ty(408)),
+                    (SUMMARY_LEFT_HALF, 1.0, 0.5 * PX),
                     EDGE, sort=_SUMMARY_SORT + 2)
 
         counts = 360.0 / (click.sens * self._yaw)
@@ -887,10 +954,29 @@ class ClickHud:
                                counts=f"{counts:.0f}")
         if self._game:
             summary_sens = f"{self._game} · {summary_sens}"
-        self._text(summary_sens,
-                   0.0, ty(438), S_SUM_SMALL, FAINT, self._ui_font,
+        self._text(summary_sens, left_cx, ty(438), S_SUM_SMALL, FAINT,
+                   self._ui_font, TextNode.ACenter, draw_order=order)
+
+        # ----- 右列：六轴属性雷达图 -----
+        self._text(tr_text(self._lang, "summary_radar_label"), right_cx,
+                   ty(130), S_SUM_LABEL, ACCENT, self._ui_font,
+                   TextNode.ACenter, draw_order=order)
+        axes = (
+            ("summary_axis_fit", click.fit_pct / 100.0),
+            ("summary_axis_accuracy", click.accuracy_score),
+            ("summary_axis_one_tap", click.one_tap_score),
+            ("summary_axis_pace", click.pace_score),
+            ("summary_axis_path", click.directness_score),
+            ("summary_axis_reaction", click.reaction_score),
+        )
+        self._build_radar(right_cx, ty(300), 104.0 * PX, axes)
+        reaction = ("—" if click.avg_reaction is None
+                    else f"{click.avg_reaction:.2f}s")
+        self._text(tr_text(self._lang, "summary_reaction", reaction=reaction),
+                   right_cx, ty(462), S_SUM_SMALL, FAINT, self._ui_font,
                    TextNode.ACenter, draw_order=order)
 
+        # ----- 底部：询问与按钮 -----
         self._summary_ask = self._text(
             tr_text(self._lang, "summary_ask"), 0.0, ty(ph_px - 104.0),
             S_SUM_ASK, BONE, self._ui_font, TextNode.ACenter,
@@ -932,6 +1018,68 @@ class ClickHud:
                 "primary": primary,
                 "rect": (cx, cz, button_w * 0.5, button_h * 0.5),
             }
+
+    def _build_radar(self, cx, cz, radius, axes):
+        """六轴属性雷达：网格 / 填充 / 描边 / 顶点四层三角形加轴标签。"""
+        count = len(axes)
+        angles = [math.pi * 0.5 - i * 2.0 * math.pi / count
+                  for i in range(count)]
+
+        def point(index, frac):
+            return (cx + math.cos(angles[index]) * radius * frac,
+                    cz + math.sin(angles[index]) * radius * frac)
+
+        grid = _Triangles()
+        for frac in (1.0, 0.5):
+            for index in range(count):
+                grid.add_segment(point(index, frac),
+                                 point((index + 1) % count, frac), 1.0 * PX)
+        for index in range(count):
+            grid.add_segment((cx, cz), point(index, 1.0), 1.0 * PX)
+        self._summary_nodes.append(
+            grid.build(self._base.aspect2d, RADAR_GRID, _SUMMARY_SORT + 5))
+
+        fill = _Triangles()
+        for index in range(count):
+            fill.add_triangle((cx, cz), point(index, axes[index][1]),
+                              point((index + 1) % count,
+                                    axes[(index + 1) % count][1]))
+        self._summary_nodes.append(
+            fill.build(self._base.aspect2d, RADAR_FILL, _SUMMARY_SORT + 5))
+
+        outline = _Triangles()
+        for index in range(count):
+            outline.add_segment(point(index, axes[index][1]),
+                                point((index + 1) % count,
+                                      axes[(index + 1) % count][1]),
+                                1.8 * PX)
+        self._summary_nodes.append(
+            outline.build(self._base.aspect2d, RADAR_LINE, _SUMMARY_SORT + 6))
+
+        dots = _Triangles()
+        half = 2.4 * PX
+        for index, (_key, frac) in enumerate(axes):
+            x, z = point(index, frac)
+            dots.add_quad((x - half, z + half), (x + half, z + half),
+                          (x + half, z - half), (x - half, z - half))
+        self._summary_nodes.append(
+            dots.build(self._base.aspect2d, RADAR_LINE, _SUMMARY_SORT + 6))
+
+        for index, (key, frac) in enumerate(axes):
+            lx, lz = point(index, 1.0)
+            cos_a, sin_a = math.cos(angles[index]), math.sin(angles[index])
+            gap = 17.0 * PX
+            x = lx + cos_a * gap
+            z = lz + sin_a * gap - 4.0 * PX
+            if cos_a > 0.25:
+                align = TextNode.ALeft
+            elif cos_a < -0.25:
+                align = TextNode.ARight
+            else:
+                align = TextNode.ACenter
+            label = f"{tr_text(self._lang, key)} {frac * 100.0:.0f}"
+            self._text(label, x, z, S_SUM_SMALL, DIM, self._ui_font, align,
+                       draw_order=_SUMMARY_SORT + 10)
 
     def _center_text(self, node, cx, cz):
         """把文字实际字形包围盒的中心对齐到 (cx, cz)。"""

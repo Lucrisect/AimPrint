@@ -81,14 +81,17 @@ def main(argv=None):
                         help="弹速 m/s，默认 120")
     parser.add_argument("--fov", type=float, default=None,
                         help="水平视场角，默认 90")
-    parser.add_argument("--mode", choices=("free", "click"), default="free",
-                        help="模式：free 自由训练 / click 点小球，默认 free")
+    parser.add_argument("--mode", choices=("free", "click", "track"),
+                        default="free",
+                        help="模式：free 自由训练 / click 点小球 / track 跟枪，默认 free")
     parser.add_argument("--lang", choices=("zh_CN", "en_US"), default="zh_CN",
                         help="界面语言，默认 zh_CN")
     parser.add_argument("--game", default=None,
                         help="训练场分类（游戏口径），默认读取主界面选的那个")
     parser.add_argument("--balls", type=int, default=None,
                         help="点小球初始数量档位（15 / 35 / 50），默认 35")
+    parser.add_argument("--seconds", type=int, default=None,
+                        help="跟枪时长档位（20 / 40 / 60 秒），默认 40")
     args = parser.parse_args(argv)
 
     configure_prc(windowed=args.windowed)
@@ -97,6 +100,7 @@ def main(argv=None):
     from src.range.app import (DEFAULT_BULLET_SPEED, DEFAULT_FOV,
                                RangeApp)
     from src.range.clicker import DEFAULT_CLICK_COUNT
+    from src.range.tracker import DEFAULT_TRACK_DURATION
 
     app = RangeApp(
         sens=args.sens,
@@ -107,6 +111,8 @@ def main(argv=None):
         lang=args.lang,
         click_count=args.balls if args.balls is not None else DEFAULT_CLICK_COUNT,
         game=args.game,
+        track_duration=(args.seconds if args.seconds is not None
+                        else DEFAULT_TRACK_DURATION),
     )
     try:
         app.run()

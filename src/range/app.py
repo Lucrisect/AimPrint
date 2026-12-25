@@ -1,11 +1,13 @@
 """
 app
 训练场独立程序（Panda3D，不依赖 Qt）：全屏第一人称射击场，鼠标控制视角。
-两种模式：
+三种模式：
 - free（自由训练）：固定靶、移动靶与掩体，左键射击，左上角显示灵敏度、
   counts/360、弹速与命中统计；
 - click（点小球）：先选 15 / 35 / 50 颗小球，再用当前灵敏度逐颗击破，
-  统计命中率、子弹消耗与灵敏度表现适配度；场景用标定的方格房间，
+  统计命中率、子弹消耗与灵敏度表现适配度；
+- track（跟枪）：先选 20 / 40 / 60 秒，用当前灵敏度跟随移动目标，
+  统计在靶率、平均偏差与脱靶次数。两种检验模式共用标定的方格房间，
   射击特效沿用第一人称手枪的枪口焰、后坐力与弹道光带。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
@@ -31,6 +33,9 @@ from src.range.hud import RangeHud
 from src.range.render import RangeRenderer
 from src.range.scene import CAMERA_POS, RangeScene, ViewModel
 from src.range.strings import text as range_text
+from src.range.track_hud import TrackHud
+from src.range.tracker import (DEFAULT_TRACK_DURATION, TRACK_RADIUS,
+                               TRACK_TIERS, TrackSession)
 from src.scene_menu import (SENS_MAX, SENS_MIN, SENS_STEP_BUTTON,
                             SENS_STEP_WHEEL, PauseMenu)
 
@@ -39,7 +44,7 @@ DEFAULT_SENS = 2.0
 DEFAULT_BULLET_SPEED = 120.0  # m/s，慢于真实弹速，便于看清飞行时间与提前量
 DEFAULT_FOV = 90.0
 MOUSE_DELTA_CLAMP = 600
-MODES = ("free", "click")
+MODES = ("free", "click", "track")
 # 点小球最后一颗命中后，等弹道飞到球位再弹出汇总，留一点命中反馈时间
 CLICK_FINISH_HOLD = 0.16
 
@@ -91,7 +96,8 @@ class _PendingShot:
 class RangeApp(ShowBase):
     def __init__(self, sens=None, bullet_speed=DEFAULT_BULLET_SPEED,
                  lock_mouse=True, fov=DEFAULT_FOV, mode="free",
-                 lang="zh_CN", click_count=DEFAULT_CLICK_COUNT, game=None):
+                 lang="zh_CN", click_count=DEFAULT_CLICK_COUNT, game=None,
+                 track_duration=DEFAULT_TRACK_DURATION):
         super().__init__()
         self.disableMouse()
 
@@ -120,14 +126,24 @@ class RangeApp(ShowBase):
         self._hits = 0
         self._pending = []
 
-        # 点小球状态：click_setup（选数量）→ click（击破中）
+        # 点小球：click_setup（选数量）→ click（击破中）
         # → click_finish（最后一发的弹道收尾）→ summary（结果汇总）
-        self._stage = "click_setup"
+        # 跟枪：track_setup（选时长）→ track（跟随中）→ summary（结果汇总）
+        if self.mode == "click":
+            self._stage = "click_setup"
+        elif self.mode == "track":
+            self._stage = "track_setup"
+        else:
+            self._stage = ""
         self._click_total = (click_count if click_count in CLICK_TIERS
                              else DEFAULT_CLICK_COUNT)
+        self._track_duration = (track_duration if track_duration in TRACK_TIERS
+                                else DEFAULT_TRACK_DURATION)
         self.click_session = None
         self.click_summary = None
         self._click_finish_at = None
+        self.track_session = None
+        self.track_summary = None
         self._pending_bursts = []
         self._record_saved = False
 
@@ -137,7 +153,7 @@ class RangeApp(ShowBase):
             self._lang = "en_US"
         self.viewmodel = ViewModel(self.camera, self.loader)
         self.hud = None
-        self.click_hud = None
+        self.mode_hud = None
         if self.mode == "free":
             self.scene = RangeScene(self.render, self._font_bold, self.loader)
             self.scene.update(0.0)
@@ -146,14 +162,20 @@ class RangeApp(ShowBase):
                                 self._font_ui, self._cjk_ok, self._lang,
                                 game=self.game.name)
         else:
-            # 点小球用标定的方格房间，不是自由训练的靶场大厅
+            # 点小球与跟枪共用标定的方格房间，不是自由训练的靶场大厅
             self.scene = ClickScene(self.render, self.loader)
             self.scene.update(0.0)
             self.renderer = CalibRenderer(self, self.viewmodel)
-            self.click_hud = ClickHud(self, self._font_label, self._font_mono,
-                                      self._font_ui, self._cjk_ok,
-                                      self._lang, self.sens, yaw=self.yaw,
-                                      game=self.game.name)
+            if self.mode == "click":
+                self.mode_hud = ClickHud(self, self._font_label,
+                                         self._font_mono, self._font_ui,
+                                         self._cjk_ok, self._lang, self.sens,
+                                         yaw=self.yaw, game=self.game.name)
+            else:
+                self.mode_hud = TrackHud(self, self._font_label,
+                                         self._font_mono, self._font_ui,
+                                         self._cjk_ok, self._lang, self.sens,
+                                         yaw=self.yaw, game=self.game.name)
 
         self.pause_menu = PauseMenu(
             self, self._font_label, self._font_ui,
@@ -180,6 +202,8 @@ class RangeApp(ShowBase):
 
         if self.mode == "click":
             self._enter_click_setup()
+        elif self.mode == "track":
+            self._enter_track_setup()
 
     # ---------- 初始化 ----------
 
@@ -236,7 +260,9 @@ class RangeApp(ShowBase):
             return False
         if self.mode == "free":
             return True
-        return self._stage in ("click", "click_finish")
+        if self.mode == "click":
+            return self._stage in ("click", "click_finish")
+        return self._stage == "track"
 
     def _on_window_event(self, win):
         if win != self.win:
@@ -363,8 +389,8 @@ class RangeApp(ShowBase):
         self._record_saved = False
         self.scene.hide_click_ball()
         self.scene.set_click_ball_hot(False)
-        self.click_hud.set_crosshair_hot(False)
-        self.click_hud.show_setup(self._click_total, self.sens)
+        self.mode_hud.set_crosshair_hot(False)
+        self.mode_hud.show_setup(self._click_total, self.sens)
 
     def _choose_click_count(self, count):
         if self._stage != "click_setup" or count not in CLICK_TIERS:
@@ -372,14 +398,14 @@ class RangeApp(ShowBase):
         if count == self._click_total:
             return
         self._click_total = count
-        self.click_hud.select_setup(count)
+        self.mode_hud.select_setup(count)
 
     def _begin_click_run(self):
         """点击“开始”：锁定鼠标，用当前灵敏度进入点小球。"""
         if self._stage != "click_setup":
             return
         self._stage = "click"
-        self.click_hud.hide_setup()
+        self.mode_hud.hide_setup()
         self._heading = 0.0
         self._pitch = 0.0
         self._recoil = 0.0
@@ -388,7 +414,7 @@ class RangeApp(ShowBase):
                                           yaw=self.yaw, game=self.game.key)
         ball = self.click_session.start(self._now(), 0.0, 0.0)
         self.scene.place_click_ball(ball.yaw, ball.pitch)
-        self.click_hud.start_run(self._click_total, self.sens,
+        self.mode_hud.start_run(self._click_total, self.sens,
                                  self.bullet_speed,
                                  360.0 / (self.sens * self.yaw))
         if self._lock_enabled:
@@ -434,10 +460,10 @@ class RangeApp(ShowBase):
         self._apply_camera()
 
         counts = 360.0 / (session.sens * self.yaw)
-        self.click_hud.shot(hit, session, counts)
+        self.mode_hud.shot(hit, session, counts)
         if hit:
             self._pending_bursts.append((now + duration, Vec3(end)))
-            self.click_hud.hit_feedback(t)
+            self.mode_hud.hit_feedback(t)
             if event == "done":
                 self.scene.hide_click_ball()
                 self.click_summary = session.summary
@@ -454,12 +480,71 @@ class RangeApp(ShowBase):
         self._stage = "summary"
         self.release_mouse()
         self.scene.set_click_ball_hot(False)
-        self.click_hud.set_crosshair_hot(False)
+        self.mode_hud.set_crosshair_hot(False)
         summary = self.click_summary or (self.click_session.summary
                                          if self.click_session else None)
         if summary is not None:
-            self.click_hud.show_summary(summary)
+            self.mode_hud.show_summary(summary)
             self._save_click_record(summary)
+
+    # ---------- 跟枪：阶段流转 ----------
+
+    def _enter_track_setup(self):
+        """选跟枪时长：释放鼠标与光标，重置视角并隐藏目标球。"""
+        self._stage = "track_setup"
+        self.release_mouse()
+        self._heading = 0.0
+        self._pitch = 0.0
+        self._recoil = 0.0
+        self._apply_camera()
+        self._pending_bursts = []
+        self.track_session = None
+        self.track_summary = None
+        self._record_saved = False
+        self.scene.hide_click_ball()
+        self.scene.set_click_ball_hot(False)
+        self.mode_hud.set_crosshair_hot(False)
+        self.mode_hud.show_setup(self._track_duration, self.sens)
+
+    def _choose_track_duration(self, duration):
+        if self._stage != "track_setup" or duration not in TRACK_TIERS:
+            return
+        if duration == self._track_duration:
+            return
+        self._track_duration = duration
+        self.mode_hud.select_setup(duration)
+
+    def _begin_track_run(self):
+        """点击“开始”：锁定鼠标，用当前灵敏度进入跟枪。"""
+        if self._stage != "track_setup":
+            return
+        self._stage = "track"
+        self.mode_hud.hide_setup()
+        self._heading = 0.0
+        self._pitch = 0.0
+        self._recoil = 0.0
+        self._apply_camera()
+        self.track_session = TrackSession(self._track_duration, self.sens,
+                                          yaw=self.yaw, game=self.game.key)
+        yaw, pitch = self.track_session.start(self._now())
+        self.scene.place_click_ball(yaw, pitch)
+        self.mode_hud.start_run(self._track_duration, self.sens,
+                                360.0 / (self.sens * self.yaw))
+        if self._lock_enabled:
+            self._lock_mouse()
+
+    def _enter_track_summary(self):
+        """时长结束：释放鼠标，展示跟枪结果并记录。"""
+        self._stage = "summary"
+        self.release_mouse()
+        self.scene.hide_click_ball()
+        self.scene.set_click_ball_hot(False)
+        self.mode_hud.set_crosshair_hot(False)
+        summary = self.track_summary or (self.track_session.summary
+                                         if self.track_session else None)
+        if summary is not None:
+            self.mode_hud.show_summary(summary)
+            self._save_track_record(summary)
 
     # ---------- 训练记录 ----------
 
@@ -469,6 +554,13 @@ class RangeApp(ShowBase):
             return
         self._record_saved = True
         record_store.add_record("click", summary.as_dict())
+
+    def _save_track_record(self, summary):
+        """一轮跟枪结束，把完整汇总（灵敏度、在靶率、偏差等）记入 data。"""
+        if summary is None or self._record_saved:
+            return
+        self._record_saved = True
+        record_store.add_record("track", summary.as_dict())
 
     def _save_free_record(self):
         """自由训练退出时记一场；至少开过一枪才记，避免空场占位。"""
@@ -502,18 +594,28 @@ class RangeApp(ShowBase):
             return
         if self._stage == "click_setup":
             x, z = self._mouse_pos()
-            hit = self.click_hud.hit_setup(x, z)
+            hit = self.mode_hud.hit_setup(x, z)
             if hit == "start":
                 self._begin_click_run()
             elif hit in CLICK_TIERS:
                 self._choose_click_count(hit)
         elif self._stage == "click":
             self._click_shoot()
+        elif self._stage == "track_setup":
+            x, z = self._mouse_pos()
+            hit = self.mode_hud.hit_setup(x, z)
+            if hit == "start":
+                self._begin_track_run()
+            elif hit in TRACK_TIERS:
+                self._choose_track_duration(hit)
         elif self._stage == "summary":
             x, z = self._mouse_pos()
-            kind = self.click_hud.hit_button(x, z)
+            kind = self.mode_hud.hit_button(x, z)
             if kind == "retry":
-                self._enter_click_setup()
+                if self.mode == "click":
+                    self._enter_click_setup()
+                else:
+                    self._enter_track_setup()
             elif kind == "exit":
                 self._quit()
 
@@ -523,8 +625,13 @@ class RangeApp(ShowBase):
             return
         if self._stage == "click_setup":
             self._begin_click_run()
-        elif self._stage == "summary" and self.click_hud.has_button("retry"):
-            self._enter_click_setup()
+        elif self._stage == "track_setup":
+            self._begin_track_run()
+        elif self._stage == "summary" and self.mode_hud.has_button("retry"):
+            if self.mode == "click":
+                self._enter_click_setup()
+            else:
+                self._enter_track_setup()
 
     def _on_right_click(self):
         if self._menu_open:
@@ -546,8 +653,8 @@ class RangeApp(ShowBase):
     def _set_crosshair_visible(self, visible):
         if self.mode == "free":
             self.hud.set_crosshair_visible(visible)
-        elif self.click_hud is not None:
-            self.click_hud.set_crosshair_visible(visible)
+        else:
+            self.mode_hud.set_crosshair_visible(visible)
 
     def _open_menu(self):
         if self._menu_open:
@@ -608,11 +715,14 @@ class RangeApp(ShowBase):
         if self.mode == "free":
             self._update_hud()
             return
-        if (self.click_session is not None
-                and self._stage in ("click", "click_finish")):
-            self.click_session.sens = value
-        if self.click_hud is not None:
-            self.click_hud.update_sens(value)
+        if self.mode == "click":
+            if (self.click_session is not None
+                    and self._stage in ("click", "click_finish")):
+                self.click_session.sens = value
+        elif (self.track_session is not None and self._stage == "track"):
+            self.track_session.sens = value
+        if self.mode_hud is not None:
+            self.mode_hud.update_sens(value)
 
     def _update_menu_hover(self):
         x, z = self._mouse_pos()
@@ -621,8 +731,8 @@ class RangeApp(ShowBase):
     # ---------- 主循环 ----------
 
     def _tick(self, task):
-        if self.mode == "click":
-            return self._tick_click(task)
+        if self.mode != "free":
+            return self._tick_mode(task)
         if self._menu_open:
             self._update_menu_hover()
             return task.cont
@@ -645,7 +755,7 @@ class RangeApp(ShowBase):
         self._update_hud()
         return task.cont
 
-    def _tick_click(self, task):
+    def _tick_mode(self, task):
         if self._menu_open:
             self._update_menu_hover()
             return task.cont
@@ -676,6 +786,30 @@ class RangeApp(ShowBase):
                 self._click_finish_at = None
                 self._enter_click_summary()
                 stage = self._stage
+        elif stage == "track":
+            session = self.track_session
+            if session is not None and session.state == "running":
+                was_on = session.on_target
+                event = session.tick(now, self._heading, self._pitch)
+                if event == "done":
+                    self.track_summary = session.summary
+                    self._enter_track_summary()
+                    stage = self._stage
+                else:
+                    error = session.aim_error(self._heading, self._pitch, now)
+                    hot = bool(error is not None and error <= TRACK_RADIUS)
+                    if hot and was_on is False:
+                        self.mode_hud.hit_feedback(t)
+                    yaw, pitch = session.target_at(now)
+                    self.scene.move_click_ball(yaw, pitch)
+                    elapsed = session.elapsed
+                    ratio = (session.on_time / elapsed if elapsed > 0.0
+                             else 0.0)
+                    avg = (session.error_sum / elapsed if elapsed > 0.0
+                           else 0.0)
+                    self.mode_hud.set_progress(
+                        elapsed, session.duration, ratio, avg,
+                        session.breaks, hot, session.duration - elapsed)
 
         # 命中爆闪按弹道飞行时间延后出现，和自由训练的命中结算节奏一致
         if self._pending_bursts:
@@ -688,20 +822,20 @@ class RangeApp(ShowBase):
             self._pending_bursts = remaining
 
         self.scene.set_click_ball_hot(hot)
-        self.click_hud.set_crosshair_hot(hot)
+        self.mode_hud.set_crosshair_hot(hot)
 
-        if stage == "click_setup":
+        if stage in ("click_setup", "track_setup"):
             mx, mz = self._mouse_pos()
-            self.click_hud.set_setup_hover(self.click_hud.hit_setup(mx, mz))
-            self.click_hud.update_setup(t)
+            self.mode_hud.set_setup_hover(self.mode_hud.hit_setup(mx, mz))
+            self.mode_hud.update_setup(t)
         elif stage == "summary":
             mx, mz = self._mouse_pos()
-            self.click_hud.set_hover(self.click_hud.hit_button(mx, mz))
+            self.mode_hud.set_hover(self.mode_hud.hit_button(mx, mz))
 
         self.scene.update(now)
         self.viewmodel.update(now)
         self.renderer.update()
-        self.click_hud.update(t)
+        self.mode_hud.update(t)
         return task.cont
 
     def _update_hud(self):
