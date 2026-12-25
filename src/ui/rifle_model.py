@@ -2,9 +2,10 @@
 rifle_model
 把 GLB（glTF 2.0 二进制）解成纯数字，交给 boot_gl 上传 GPU。
 
-只覆盖这份素材用到的子集：单场景、node 只带 translation / scale、POSITION 与
-NORMAL 是归一化 short（KHR_mesh_quantization）、索引 ushort、无贴图无 sparse。
-别的特性一概不认，遇上就抛异常，由调用方决定还要不要画枪。
+只覆盖枪模型用到的子集：单场景、node 只带 translation / scale（不能带旋转 /
+矩阵）、POSITION 与 NORMAL 支持 float32 或归一化 short（KHR_mesh_quantization）、
+索引 ushort / uint、无贴图无 sparse。别的特性一概不认，遇上就抛异常，由调用方
+决定还要不要画枪。
 
 解出来的顶点已经是「展示空间」：整体包围盒居中到原点、绕 Y 轴转四分之一圈让
 枪口指向 +X、单位为米。放到世界里要放大多少倍留给调用方，这里只交代几何本身。

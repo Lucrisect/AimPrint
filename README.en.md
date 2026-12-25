@@ -128,6 +128,7 @@ Calibration, the range, Convert and the UI dropdown all read the same registry.
 ## Credits and license
 
 - 3D model assets from [3DAssets.dev](https://3dassets.dev) (CC0 1.0): *FPS Guns and Shooting Range*, *Mega Weapon Pack*, *Machine Shop and Factory Hall*.
+- Boot-screen rifle model “M4” by Kristian M ([Poly Pizza](https://poly.pizza/m/9c_2lPvKB8u), CC BY 3.0).
 - Pistol model “TTI G34” by nebula075 ([Sketchfab](https://skfb.ly/p7SpB), CC BY 4.0).
 - Built with [Python](https://www.python.org/), [Panda3D](https://www.panda3d.org/), [PySide6 / Qt](https://www.qt.io/) and [Nuitka](https://nuitka.net/).
 - Released under the **GNU General Public License v3.0 or later**; see [LICENSE](LICENSE). The in-app **Settings → Acknowledgements** page lists contributors and sponsors.
