@@ -135,6 +135,7 @@ def main():
 
     from src.core import announcement, collaborators, i18n, paths, settings, updater
     from src.ui.about_view import AboutView
+    from src.ui.crosshair_view import CrosshairView
     from src.ui.frame import PUSH_DURATION, ShellWindow
     from src.ui.main_view import MainView
     from src.ui.settings_view import SettingsView
@@ -161,6 +162,7 @@ def main():
     boot = make_boot()
     main_view = MainView()
     settings_view = SettingsView()
+    crosshair_view = CrosshairView()
     about_view = AboutView()
     thanks_view = ThanksView()
     update_view = UpdateView()
@@ -168,6 +170,7 @@ def main():
     window.stack.addWidget(boot)
     window.stack.addWidget(main_view)
     window.stack.addWidget(settings_view)
+    window.stack.addWidget(crosshair_view)
     window.stack.addWidget(about_view)
     window.stack.addWidget(thanks_view)
     window.stack.addWidget(update_view)
@@ -210,6 +213,7 @@ def main():
         boot.refresh_texts()
         main_view.retranslate()
         settings_view.retranslate()
+        crosshair_view.retranslate()
         about_view.retranslate()
         thanks_view.retranslate()
         update_view.retranslate()
@@ -301,6 +305,7 @@ def main():
     def on_section_requested(source, key):
         pages = {
             "general": settings_view,
+            "crosshair": crosshair_view,
             "about": about_view,
             "thanks": thanks_view,
         }
@@ -320,12 +325,15 @@ def main():
     main_view.range_requested.connect(start_range)
     main_view.calibration_requested.connect(start_calibration)
     settings_view.back_requested.connect(open_main)
+    crosshair_view.back_requested.connect(open_main)
     about_view.back_requested.connect(open_main)
     thanks_view.back_requested.connect(open_main)
     about_view.update_requested.connect(open_update)
     update_view.back_requested.connect(close_update)
     settings_view.section_requested.connect(
         lambda key: on_section_requested(settings_view, key))
+    crosshair_view.section_requested.connect(
+        lambda key: on_section_requested(crosshair_view, key))
     about_view.section_requested.connect(
         lambda key: on_section_requested(about_view, key))
     thanks_view.section_requested.connect(

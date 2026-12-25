@@ -1,6 +1,6 @@
 """
 settings_base
-设置区公共外壳：左侧“常规 / 关于”同级导航，右侧内容区由子类绘制。
+设置区公共外壳：左侧“常规 / 准星 / 关于 / 致谢”同级导航，右侧内容区由子类绘制。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -19,7 +19,7 @@ ITEM_H = 44
 ITEM_GAP = 8
 ITEM_TOP = 124
 
-SECTIONS = ("general", "about", "thanks")
+SECTIONS = ("general", "crosshair", "about", "thanks")
 
 
 class SettingsPage(QWidget):
@@ -120,6 +120,15 @@ class SettingsPage(QWidget):
                 painter.setBrush(QColor(theme.BG))
                 painter.drawEllipse(QPointF(x + knob, y + offset), 2.2, 2.2)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
+        elif key == "crosshair":
+            # 圆环 + 四向短线 + 中心点，表示准星
+            painter.drawEllipse(center, 6.4, 6.4)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                painter.drawLine(QPointF(x + dx * 8.6, y + dy * 8.6),
+                                 QPointF(x + dx * 11.2, y + dy * 11.2))
+            painter.setBrush(color)
+            painter.drawEllipse(center, 1.3, 1.3)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
         elif key == "thanks":
             # 心形，表示致谢
             path = QPainterPath()

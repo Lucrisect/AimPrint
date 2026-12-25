@@ -17,6 +17,7 @@ from panda3d.core import (NodePath, PNMImage, SamplerState, TextNode, Texture,
 from src.calib.session import (BALL_ANGLE_RADIUS, BLOCK_SIZE, DEFAULT_PRESET,
                                M_YAW, PRESET_ORDER, PRESETS, _round_sens)
 from src.calib.strings import text as tr_text
+from src.range.crosshair_nodes import Crosshair
 
 REF_HEIGHT = 900.0
 PX = 2.0 / REF_HEIGHT
@@ -26,7 +27,6 @@ BONE = (0.941, 0.918, 0.878, 0.96)
 DIM = (0.588, 0.616, 0.659, 0.92)
 FAINT = (0.420, 0.450, 0.500, 0.80)
 HINT = (0.690, 0.714, 0.753, 0.88)
-INK = (0.010, 0.012, 0.016, 0.72)
 EDGE = (0.235, 0.270, 0.320, 0.65)
 
 S_KICKER = 0.032
@@ -81,12 +81,6 @@ BTN_DISABLED_TEXT = (0.55, 0.57, 0.62, 0.60)
 
 MARGIN = 52.0
 ROW_TOPS = (188.0, 216.0, 244.0, 272.0)
-
-# 准星（参考像素），与训练场保持同一套尺寸
-GAP = 7.0
-REACH = 18.0
-THICK = 2.0
-CROSS_COLOR = (0.96, 0.94, 0.89, 1.0)
 
 _DRAW_ORDER = 100
 _SUMMARY_SORT = 200
@@ -314,13 +308,8 @@ class CalibHud:
         self._arrow_visible = False
         self._arrow.hide()
 
-        # ---------- 准星 ----------
-        self._outline = [self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), INK)
-                         for _ in range(4)]
-        self._bars = [self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0),
-                                  CROSS_COLOR) for _ in range(4)]
-        self._dot = self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), CROSS_COLOR)
-        self._layout_crosshair()
+        # ---------- 准星：样式与颜色来自 [crosshair] 配置 ----------
+        self._crosshair = Crosshair(self._image)
 
     # ---------- 构建小工具 ----------
 
@@ -386,42 +375,18 @@ class CalibHud:
     # ---------- 准星 ----------
 
     def _layout_crosshair(self):
-        for index, quad in enumerate(self._bars):
-            outline = self._outline[index]
-            if index < 2:
-                sign = -1.0 if index == 0 else 1.0
-                cx, cz = sign * (GAP + REACH) * 0.5 * PX, 0.0
-                w, h = (REACH - GAP) * PX, THICK * PX
-                ow, oh = (REACH - GAP + 2.0) * PX, (THICK + 2.0) * PX
-            else:
-                sign = -1.0 if index == 2 else 1.0
-                cx, cz = 0.0, sign * (GAP + REACH) * 0.5 * PX
-                w, h = THICK * PX, (REACH - GAP) * PX
-                ow, oh = (THICK + 2.0) * PX, (REACH - GAP + 2.0) * PX
-            quad.setPos(cx, 0.0, cz)
-            quad.setScale(w * 0.5, 1.0, h * 0.5)
-            outline.setPos(cx, 0.0, cz)
-            outline.setScale(ow * 0.5, 1.0, oh * 0.5)
-        dot_half = 1.0 * PX
-        self._dot.setPos(0.0, 0.0, 0.0)
-        self._dot.setScale(dot_half, 1.0, dot_half)
+        self._crosshair.refresh(0.0, self._cross_hot)
 
     def set_crosshair_visible(self, visible):
         """打开菜单时隐藏准星，回到 3D 时恢复。"""
-        for node in (*self._outline, *self._bars, self._dot):
-            if visible:
-                node.show()
-            else:
-                node.hide()
+        self._crosshair.set_visible(visible)
 
     def set_crosshair_hot(self, hot):
         hot = bool(hot)
         if hot == self._cross_hot:
             return
         self._cross_hot = hot
-        color = ACCENT if hot else CROSS_COLOR
-        for node in (*self._bars, self._dot):
-            node.setColor(*color)
+        self._layout_crosshair()
 
     # ---------- 轮次与状态 ----------
 
