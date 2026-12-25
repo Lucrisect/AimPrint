@@ -600,3 +600,224 @@ class DropdownSelect(QWidget):
             action.triggered.connect(
                 lambda _checked=False, index=order: self.set_index(index, notify=True))
         menu.exec(self.mapToGlobal(QPointF(0, self.height() + 4).toPoint()))
+
+
+class StepperValue(QWidget):
+    """数值步进框：左右两侧按钮粗调，滚轮与左右方向键细调，与局内菜单一致。"""
+
+    changed = Signal(float)
+
+    def __init__(self, value=0.0, minimum=0.0, maximum=1.0, *,
+                 step_button=0.5, step_wheel=0.01, decimals=2, parent=None):
+        super().__init__(parent)
+        self._min = float(minimum)
+        self._max = float(maximum)
+        self._step_button = float(step_button)
+        self._step_wheel = float(step_wheel)
+        self._decimals = int(decimals)
+        self._value = 0.0
+        self._hover = 0
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.set_value(value)
+
+    def value(self):
+        return self._value
+
+    def set_range(self, minimum, maximum):
+        self._min = float(minimum)
+        self._max = float(maximum)
+        self.set_value(self._value)
+
+    def set_value(self, value):
+        """外部同步数值（不触发 changed）。"""
+        self._value = round(max(self._min, min(self._max, float(value))),
+                            self._decimals)
+        self.update()
+
+    def _nudge(self, direction, step):
+        target = round(self._value + direction * step, self._decimals)
+        target = round(max(self._min, min(self._max, target)), self._decimals)
+        if abs(target - self._value) < 1e-9:
+            return
+        self._value = target
+        self.update()
+        self.changed.emit(self._value)
+
+    def _zone_at(self, x):
+        zone = 40.0
+        if x < zone:
+            return -1
+        if x > self.width() - zone:
+            return 1
+        return 0
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        zone = 40.0
+        left_rect = QRectF(rect.left(), rect.top(), zone, rect.height())
+        right_rect = QRectF(rect.right() - zone, rect.top(), zone, rect.height())
+
+        if self.hasFocus():
+            border = QColor(theme.ACCENT)
+            fill = QColor(255, 255, 255, 10)
+        elif self._hover:
+            border = QColor(theme.TEXT_DIM)
+            fill = QColor(255, 255, 255, 6)
+        else:
+            border = QColor(theme.EDGE_HI)
+            fill = QColor(255, 255, 255, 6)
+        painter.setPen(QPen(border, 1))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, 10, 10)
+
+        if self._hover:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 10))
+            if self._hover < 0:
+                painter.drawRoundedRect(left_rect.adjusted(3, 3, 0, -3), 8, 8)
+            else:
+                painter.drawRoundedRect(right_rect.adjusted(0, 3, -3, -3), 8, 8)
+
+        painter.setFont(_font(16, QFont.Weight.Medium))
+        for zone_rect, sign, zone_id in ((left_rect, "\u2212", -1),
+                                         (right_rect, "+", 1)):
+            painter.setPen(QColor(theme.ACCENT_HI if self._hover == zone_id
+                                  else theme.TEXT_DIM))
+            painter.drawText(zone_rect, Qt.AlignmentFlag.AlignCenter, sign)
+
+        value_font = QFont()
+        value_font.setFamilies([theme.FONT_MONO, theme.FONT_UI])
+        value_font.setPixelSize(16)
+        value_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(value_font)
+        painter.setPen(QColor(theme.TEXT))
+        value_rect = QRectF(left_rect.right(), rect.top(),
+                            right_rect.left() - left_rect.right(), rect.height())
+        painter.drawText(value_rect, Qt.AlignmentFlag.AlignCenter,
+                         f"{self._value:.{self._decimals}f}")
+        painter.end()
+
+    def mouseMoveEvent(self, event):
+        zone = self._zone_at(event.position().x())
+        if zone != self._hover:
+            self._hover = zone
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover:
+            self._hover = 0
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        zone = self._zone_at(event.position().x())
+        if zone:
+            self._nudge(zone, self._step_button)
+        event.accept()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta:
+            self._nudge(1 if delta > 0 else -1, self._step_wheel)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            self._nudge(-1 if key == Qt.Key.Key_Left else 1, self._step_button)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
+
+
+class ModeCard(QWidget):
+    """模式选择卡片：标题 + 一行说明，整块可点，右侧箭头提示进入。"""
+
+    clicked = Signal()
+
+    def __init__(self, title="", desc="", parent=None):
+        super().__init__(parent)
+        self._title = title
+        self._desc = desc
+        self._hover = False
+        self._pressed = False
+        self.setFixedHeight(92)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def setText(self, title, desc):
+        self._title = title
+        self._desc = desc
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._pressed = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        else:
+            event.ignore()
+
+    def mouseReleaseEvent(self, event):
+        was_pressed = self._pressed
+        self._pressed = False
+        self.update()
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton:
+            if QRectF(self.rect()).contains(event.position()):
+                self.clicked.emit()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        hover = self._hover and not self._pressed
+        painter.setPen(QPen(QColor(theme.ACCENT if self._hover else theme.EDGE), 1))
+        painter.setBrush(QColor(255, 255, 255, 8 if hover else 4))
+        painter.drawRoundedRect(rect, 12, 12)
+
+        left = rect.left() + 22.0
+        painter.setFont(_font(16, QFont.Weight.DemiBold))
+        painter.setPen(QColor(theme.ACCENT_HI if hover else theme.TEXT))
+        painter.drawText(QPointF(left, rect.top() + 40.0), self._title)
+
+        painter.setFont(_font(11))
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(left, rect.top() + 63.0), self._desc)
+
+        cx, cy = rect.right() - 24.0, rect.center().y()
+        pen = QPen(QColor(theme.ACCENT_HI if hover else theme.TEXT_DIM), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(cx - 3.0, cy - 5.0), QPointF(cx + 2.0, cy))
+        painter.drawLine(QPointF(cx + 2.0, cy), QPointF(cx - 3.0, cy + 5.0))
+        painter.end()

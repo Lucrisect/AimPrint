@@ -168,7 +168,7 @@ class ClickHud:
     """点小球模式的全部 2D 界面：读数、准星、数量选择面板与结果汇总。"""
 
     def __init__(self, base, label_font, mono_font, ui_font, ui_is_cjk, lang,
-                 sens=2.0, yaw=M_YAW):
+                 sens=2.0, yaw=M_YAW, game=""):
         self._base = base
         self._lang = lang
         self._label_font = label_font
@@ -177,6 +177,7 @@ class ClickHud:
         self._ui_is_cjk = bool(ui_is_cjk)
         self._sens = float(sens)
         self._yaw = float(yaw) if yaw and yaw > 0 else M_YAW
+        self._game = str(game or "")
         self._white = _white_texture()
         self._dot_tex = _dot_texture()
         self._aspect = base.getAspectRatio()
@@ -250,8 +251,13 @@ class ClickHud:
         self._bar_fill.hide()
 
         # ---------- 右上：场地标签 + 命中状态 ----------
-        self._text(tr_text(lang, "bay"), right, y(58), S_KICKER, DIM,
-                   label_font, TextNode.ARight)
+        bay_text = tr_text(lang, "bay")
+        bay_font = label_font
+        if self._game:
+            bay_text = f"{self._game} · {bay_text}"
+            bay_font = self._ui_font
+        self._text(bay_text, right, y(58), S_KICKER, DIM,
+                   bay_font, TextNode.ARight)
         self._status_text = self._text("", right, y(100), S_STATUS, BONE,
                                        self._ui_font, TextNode.ARight,
                                        may_change=True)
@@ -475,8 +481,10 @@ class ClickHud:
         self._hit_at = None
         self._cross_hot = False
         self._title.setText(tr_text(self._lang, "title"))
-        self._subtitle.setText(tr_text(self._lang, "subtitle",
-                                       total=self._total))
+        subtitle = tr_text(self._lang, "subtitle", total=self._total)
+        if self._game:
+            subtitle = f"{self._game} · {subtitle}"
+        self._subtitle.setText(subtitle)
         self._last_values = None
         self._set_values((
             _fmt_sens(sens),
@@ -676,8 +684,11 @@ class ClickHud:
             return
         choice = self._setup_choice
         if self._setup_desc_node is not None:
-            self._setup_desc_node.setText(tr_text(
-                self._lang, "setup_desc", sens=_fmt_sens(self._setup_sens)))
+            desc = tr_text(self._lang, "setup_desc",
+                           sens=_fmt_sens(self._setup_sens))
+            if self._game:
+                desc = f"{self._game} · {desc}"
+            self._setup_desc_node.setText(desc)
         hover = self._setup_hover
         for key, label in self._setup_labels.items():
             if key == choice:
@@ -871,9 +882,12 @@ class ClickHud:
                     EDGE, sort=_SUMMARY_SORT + 2)
 
         counts = 360.0 / (click.sens * self._yaw)
-        self._text(tr_text(self._lang, "summary_sens",
-                           sens=_fmt_sens(click.sens),
-                           counts=f"{counts:.0f}"),
+        summary_sens = tr_text(self._lang, "summary_sens",
+                               sens=_fmt_sens(click.sens),
+                               counts=f"{counts:.0f}")
+        if self._game:
+            summary_sens = f"{self._game} · {summary_sens}"
+        self._text(summary_sens,
                    0.0, ty(438), S_SUM_SMALL, FAINT, self._ui_font,
                    TextNode.ACenter, draw_order=order)
 

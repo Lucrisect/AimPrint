@@ -140,7 +140,7 @@ def main(argv=None):
     parser.add_argument("--lang", choices=("zh_CN", "en_US"), default="zh_CN",
                         help="界面语言")
     parser.add_argument("--game", default=None,
-                        help="标定分类（cs2 / valorant / apex / overwatch），"
+                        help="标定分类（游戏口径，如 cs2 / valorant / cod），"
                              "默认读取主界面选的那个")
     args = parser.parse_args(argv)
 

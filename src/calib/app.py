@@ -87,11 +87,12 @@ class CalibApp(ShowBase):
         self.viewmodel = ViewModel(self.camera, self.loader)
         self.renderer = CalibRenderer(self, self.viewmodel)
         self.session = CalibrationSession(self.sens, self.dpi,
-                                          preset=self.preset, yaw=self.yaw)
+                                          preset=self.preset, yaw=self.yaw,
+                                          game=self.game.key)
         self.hud = CalibHud(self, self._font_label, self._font_mono,
                             self._font_ui, self._lang,
                             self.sens, self.dpi, self.session.total_rounds,
-                            yaw=self.yaw)
+                            yaw=self.yaw, game=self.game.name)
         self.pause_menu = PauseMenu(
             self, self._font_label, self._font_ui,
             lambda key: tr_text(self._lang, key))

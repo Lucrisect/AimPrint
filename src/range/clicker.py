@@ -139,10 +139,12 @@ class ClickSummary:
     fit_pct: float
     verdict: str
     records: list = field(default_factory=list)
+    game: str = ""
 
     def as_dict(self):
         return {
             "sens": round(self.sens, 4),
+            "game": self.game,
             "balls": self.balls,
             "shots": self.shots,
             "hits": self.hits,
@@ -167,7 +169,7 @@ class ClickSummary:
         }
 
 
-def summarize_click(records, shots, total, start_time, end_time, sens):
+def summarize_click(records, shots, total, start_time, end_time, sens, game=""):
     """按全部击破记录结算表现；缺样本时给出空结果，不抛异常。"""
     records = list(records or [])
     balls = len(records)
@@ -180,7 +182,7 @@ def summarize_click(records, shots, total, start_time, end_time, sens):
             duration=duration, avg_time=0.0, avg_reaction=None,
             directness=0.0, pace_ratio=0.0, accuracy_score=0.0,
             one_tap_score=0.0, pace_score=0.0, directness_score=0.0,
-            fit_pct=0.0, verdict="low", records=[])
+            fit_pct=0.0, verdict="low", records=[], game=game)
 
     hits = balls
     misses = max(0, shots - hits)
@@ -227,6 +229,7 @@ def summarize_click(records, shots, total, start_time, end_time, sens):
         fit_pct=fit_pct,
         verdict=fit_verdict(fit_pct),
         records=records,
+        game=game,
     )
 
 
@@ -234,12 +237,13 @@ class ClickSession:
     """一次点小球检验：每帧喂鼠标增量，左键调用 shoot 结算命中或脱靶。"""
 
     def __init__(self, count=DEFAULT_CLICK_COUNT, sens=2.0, rng=None,
-                 yaw=M_YAW):
+                 yaw=M_YAW, game=""):
         if sens is None or not math.isfinite(sens) or sens <= 0:
             raise ValueError("sens must be a positive number")
         self.total = max(1, int(count))
         self.sens = float(sens)
         self.yaw = float(yaw) if yaw and yaw > 0 else M_YAW
+        self.game = str(game or "")
         self._rng = rng if rng is not None else random.Random()
         self.state = "idle"
         self.ball = None
@@ -359,7 +363,7 @@ class ClickSession:
             self.ball = None
             self.summary = summarize_click(
                 self.records, self.shots, self.total,
-                self.start_time, self.end_time, self.sens)
+                self.start_time, self.end_time, self.sens, game=self.game)
             return "done"
 
         self._prev = (current.yaw, current.pitch)

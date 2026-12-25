@@ -210,12 +210,14 @@ class CalibrationSummary:
     rounds: list = field(default_factory=list)
     blocks: list = field(default_factory=list)
     preset: str = DEFAULT_PRESET
+    game: str = ""
 
     def as_dict(self):
         return {
             "sens": self.sens,
             "dpi": self.dpi,
             "preset": self.preset,
+            "game": self.game,
             "total_rounds": self.total_rounds,
             "valid_count": self.valid_count,
             "used_count": self.used_count,
@@ -247,7 +249,7 @@ def _median(values):
 
 def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
               match_tol=MATCH_TOL, ci_limit=CI_LIMIT_PCT,
-              preset=DEFAULT_PRESET, yaw=M_YAW):
+              preset=DEFAULT_PRESET, yaw=M_YAW, game=""):
     """汇总全部轮次：最终建议值以最后一组的结论为准，离散度取后 10 次估算。"""
     blocks = list(blocks or [])
     valid = [r for r in results if r.valid and r.counts360 > 0.0]
@@ -312,6 +314,7 @@ def summarize(results, sens, dpi, total_rounds=TOTAL_ROUNDS, blocks=None,
         rounds=[r.as_dict() for r in results],
         blocks=blocks,
         preset=preset,
+        game=game,
     )
 
 
@@ -320,11 +323,13 @@ class CalibrationSession:
 
     def __init__(self, sens, dpi=None, total_rounds=TOTAL_ROUNDS,
                  angles=ROUND_ANGLES, block_size=BLOCK_SIZE,
-                 preset=DEFAULT_PRESET, yaw=M_YAW):
+                 preset=DEFAULT_PRESET, yaw=M_YAW, game=""):
         if sens is None or not math.isfinite(sens) or sens <= 0:
             raise ValueError("sens must be a positive number")
         # 分类口径：每 1 点 sens、每 1 个计数转多少度。CS/Apex 0.022、Valorant 0.07…
         self.yaw = float(yaw) if yaw and yaw > 0 else M_YAW
+        # 分类键（游戏口径）：随汇总与记录一起保存
+        self.game = str(game or "")
         self.start_sens = float(sens)
         self.sens = self.start_sens
         self.dpi = float(dpi) if dpi else None
@@ -598,5 +603,6 @@ class CalibrationSession:
                                  self.total_rounds, self.blocks,
                                  match_tol=self.match_tol,
                                  ci_limit=self.ci_limit,
-                                 preset=self.preset, yaw=self.yaw)
+                                 preset=self.preset, yaw=self.yaw,
+                                 game=self.game)
         return self.summary

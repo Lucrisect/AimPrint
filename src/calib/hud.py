@@ -186,7 +186,7 @@ def _text_width(content, font, scale):
 
 class CalibHud:
     def __init__(self, base, label_font, mono_font, ui_font, lang,
-                 sens, dpi, total_rounds, yaw=M_YAW):
+                 sens, dpi, total_rounds, yaw=M_YAW, game=""):
         self._base = base
         self._lang = lang
         self._label_font = label_font
@@ -195,6 +195,7 @@ class CalibHud:
         self._sens = float(sens)
         self._dpi = dpi
         self._yaw = float(yaw) if yaw and yaw > 0 else M_YAW
+        self._game = str(game or "")
         self._total = int(total_rounds)
         self._white = _white_texture()
         self._dot_tex = _dot_texture()
@@ -245,7 +246,10 @@ class CalibHud:
                     (ACCENT[0], ACCENT[1], ACCENT[2], 0.30))
         self._text(tr_text(lang, "title"), left, y(118), S_TITLE, BONE,
                    self._ui_font, TextNode.ALeft)
-        self._text(tr_text(lang, "subtitle"), left, y(145), S_SUB, DIM,
+        subtitle = tr_text(lang, "subtitle")
+        if self._game:
+            subtitle = f"{self._game} · {subtitle}"
+        self._text(subtitle, left, y(145), S_SUB, DIM,
                    self._ui_font, TextNode.ALeft)
 
         rows = (
@@ -691,10 +695,13 @@ class CalibHud:
         preset = self._setup_preset
         spec = PRESETS[preset]
         if self._setup_desc_node is not None:
-            self._setup_desc_node.setText(tr_text(
+            desc = tr_text(
                 self._lang, "setup_desc",
                 tol=_fmt_pct(spec["match_tol"] * 100.0),
-                ci=_fmt_pct(spec["ci_limit"])))
+                ci=_fmt_pct(spec["ci_limit"]))
+            if self._game:
+                desc = f"{self._game} · {desc}"
+            self._setup_desc_node.setText(desc)
         hover = self._setup_hover
         for key, label in self._setup_labels.items():
             if key == preset:
@@ -850,8 +857,11 @@ class CalibHud:
 
         # 建议数值：最后一组验证通过用强调色，仍是修正值时用常规色
         value_color = ACCENT if summary.verified else BONE
-        self._text(tr_text(self._lang, "summary_value",
-                           sens=_fmt_sens(summary.suggested_sens)),
+        value_text = tr_text(self._lang, "summary_value",
+                             sens=_fmt_sens(summary.suggested_sens))
+        if self._game:
+            value_text = f"{self._game} · {value_text}"
+        self._text(value_text,
                    0.0, ty(152), S_SUM_VERDICT, value_color, self._ui_font,
                    TextNode.ACenter, draw_order=order)
         self._text(tr_text(self._lang, f"summary_desc_{summary.verdict}"),
