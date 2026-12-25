@@ -26,8 +26,8 @@ from src.convert import convert_counts, convert_sens
 from src.core import announcement, calib_store, record_store, settings
 from src.core.i18n import get_language, tr
 from src.ui import theme
-from src.ui.widgets import (DropdownSelect, LinkButton, RowButton,
-                            SegmentedControl, ui_font)
+from src.ui.widgets import (DropdownSelect, LinkButton, ModeCard, RowButton,
+                            SegmentedControl, StepperValue, ui_font)
 
 RAIL_W = 76
 STEP = 0.016
@@ -66,12 +66,11 @@ DPI_W = 160
 BTN_W = 200
 BTN_CLOSED_Y = 422
 BTN_OPEN_Y = 442
-RANGE_BTN_Y = 252
-RANGE_BTN2_Y = 350
-RANGE_BTN_W = 360
-RANGE_DESC1_Y = 320
-RANGE_DESC2_Y = 418
-RANGE_HINT_Y = 472
+# 靶场页：左侧分类与灵敏度，右侧两张模式卡片
+RANGE_MODES_TOP = 202
+RANGE_CARD_H = 92
+RANGE_CARD_GAP = 16
+RANGE_HINT_Y = 410
 # 记录页：分类分段控件 + 可滚动记录卡片
 RECORDS_SEG_Y = 228
 RECORDS_SEG_W = 360
@@ -330,19 +329,24 @@ class MainView(QWidget):
         self._layout_home()
 
     def _build_range_page(self):
-        """靶场页的两个模式入口：自由训练与点小球，标题与说明由自绘内容给出。"""
+        """靶场页控件：右侧两张模式卡片 + 左侧灵敏度步进框，其余由自绘内容给出。"""
         self._range_page = QWidget(self)
         self._range_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._range_page.hide()
 
-        self._free_btn = RowButton(tr("range.mode_free"), self._range_page,
-                                   arrow=True)
-        self._free_btn.clicked.connect(
+        self._free_card = ModeCard(tr("range.mode_free"),
+                                   tr("range.mode_free_desc"), self._range_page)
+        self._free_card.clicked.connect(
             lambda: self.range_requested.emit("free", self._game.key))
-        self._click_btn = RowButton(tr("range.mode_click"), self._range_page,
-                                    arrow=True)
-        self._click_btn.clicked.connect(
+        self._click_card = ModeCard(tr("range.mode_click"),
+                                    tr("range.mode_click_desc"), self._range_page)
+        self._click_card.clicked.connect(
             lambda: self.range_requested.emit("click", self._game.key))
+
+        self._range_sens = StepperValue(
+            float(self._sens_edit.text().strip()), self._game.low, self._game.high,
+            step_button=0.5, step_wheel=0.01, parent=self._range_page)
+        self._range_sens.changed.connect(self._on_range_sens)
 
         self._layout_home()
 
@@ -422,8 +426,8 @@ class MainView(QWidget):
         self._dpi_link.setText(tr("home.dpi_hide" if self._dpi_open else "home.dpi_show"))
         self._start_btn.setText(tr("home.start"))
         self._star_btn.setText(tr("home.star_github"))
-        self._free_btn.setText(tr("range.mode_free"))
-        self._click_btn.setText(tr("range.mode_click"))
+        self._free_card.setText(tr("range.mode_free"), tr("range.mode_free_desc"))
+        self._click_card.setText(tr("range.mode_click"), tr("range.mode_click_desc"))
         self._records_seg.setOptions(self._records_options())
         self._convert_source_select.set_items(self._convert_source_items())
         self._convert_dpi_link.setText(
@@ -477,10 +481,15 @@ class MainView(QWidget):
         place(self._star_btn, m["x0"], HOME_STAR_Y, star_w, INPUT_H)
         if hasattr(self, "_range_page"):
             self._range_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
-            self._free_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN_Y - oy),
-                                       RANGE_BTN_W, INPUT_H)
-            self._click_btn.setGeometry(int(m["x0"] - ox), int(RANGE_BTN2_Y - oy),
-                                        RANGE_BTN_W, INPUT_H)
+            card_w = max(0, int(m["right"] - m["panel_x"]))
+            self._free_card.setGeometry(int(m["panel_x"] - ox),
+                                        int(RANGE_MODES_TOP - oy), card_w, RANGE_CARD_H)
+            self._click_card.setGeometry(
+                int(m["panel_x"] - ox),
+                int(RANGE_MODES_TOP + RANGE_CARD_H + RANGE_CARD_GAP - oy),
+                card_w, RANGE_CARD_H)
+            self._range_sens.setGeometry(int(m["x0"] - ox), int(SENS_TOP - oy),
+                                         SENS_W, INPUT_H)
         if hasattr(self, "_records_page"):
             self._records_page.setGeometry(RAIL_W, BODY_TOP, max(0, w - ox), max(0, h - oy))
             self._records_seg.setGeometry(int(m["x0"] - ox),
@@ -533,6 +542,8 @@ class MainView(QWidget):
             return
         self._game = game
         self._sens_edit.setText(_format_sens(game.default))
+        self._range_sens.set_range(game.low, game.high)
+        self._range_sens.set_value(game.default)
         self._sync_convert_game(game)
         self._notice_key = None
         self._set_field_error(self._sens_edit, False)
@@ -618,9 +629,28 @@ class MainView(QWidget):
             return
 
         settings.save_calibration_start(sens, dpi, self._game.key)
+        self._range_sens.set_value(sens)
         self._notice_key = "home.calib_starting"
         self.update()
         self.calibration_requested.emit(sens, dpi, self._game.key)
+
+    def _on_range_sens(self, value):
+        """靶场页局外调灵敏度：同步标定页输入并写回配置，三处始终同一个值。"""
+        self._sens_edit.setText(_format_sens(value))
+        self._set_field_error(self._sens_edit, False)
+        self._notice_key = None
+        dpi = None
+        text = self._dpi_edit.text().strip() if self._dpi_open else ""
+        if text:
+            try:
+                dpi = float(text)
+            except ValueError:
+                dpi = None
+        try:
+            settings.save_calibration_start(value, dpi, self._game.key)
+        except OSError as error:
+            print(f"[main] 保存灵敏度失败：{error}")
+        self.update()
 
     def _load_baseline(self):
         """最近一次标定结果：读本地保存的汇总，转成面板需要的字段。"""
@@ -676,6 +706,7 @@ class MainView(QWidget):
             return
         dpi = _positive_number(data.get("suggested_dpi"))
         self._sens_edit.setText(_format_sens(sens))
+        self._range_sens.set_value(sens)
         self._set_field_error(self._sens_edit, False)
         if dpi is not None:
             self._dpi_edit.setText(_format_dpi(dpi))
@@ -1488,8 +1519,10 @@ class MainView(QWidget):
                          value)
 
     def _paint_range(self, painter, area):
-        """靶场页：标题、说明与模式简介自绘，两个模式按钮由 _range_page 容器承载。"""
+        """靶场页：左侧分类与灵敏度，右侧训练模式卡片（卡片控件由 _range_page 承载）。"""
         x0 = RAIL_W + PAGE_PAD
+        m = self._home_metrics()
+        panel_x = m["panel_x"]
 
         painter.setFont(ui_font(24, QFont.Weight.DemiBold, 1.0))
         painter.setPen(QColor(theme.TEXT))
@@ -1501,10 +1534,35 @@ class MainView(QWidget):
                          Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft
                          | Qt.AlignmentFlag.AlignTop, tr("range.subtitle"))
 
+        # 分类行：全局分类只在这里显示当前档位，口径备注跟在名称后面
+        caption_font = ui_font(10, QFont.Weight.DemiBold, 1.6)
+        painter.setFont(caption_font)
+        painter.setPen(QColor(theme.TEXT_DIM))
+        painter.drawText(QPointF(x0, CATEGORY_TOP + CATEGORY_H / 2 + 4), tr("home.category"))
+        caption_w = QFontMetrics(caption_font).horizontalAdvance(tr("home.category"))
+        name_x = x0 + caption_w + 12
+        name_font = ui_font(15, QFont.Weight.DemiBold)
+        painter.setFont(name_font)
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(name_x, CATEGORY_TOP + 22), self._game.name)
+        name_w = QFontMetrics(name_font).horizontalAdvance(self._game.name)
         painter.setFont(ui_font(11))
         painter.setPen(QColor(theme.TEXT_FAINT))
-        painter.drawText(QPointF(x0, RANGE_DESC1_Y), tr("range.mode_free_desc"))
-        painter.drawText(QPointF(x0, RANGE_DESC2_Y), tr("range.mode_click_desc"))
+        painter.drawText(QPointF(name_x + name_w + 12, CATEGORY_TOP + 21),
+                         self._game.note)
+
+        painter.setPen(QPen(QColor(theme.EDGE), 1))
+        painter.drawLine(QPointF(x0, RULE_Y), QPointF(x0 + LEFT_COL_W, RULE_Y))
+
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold))
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(QPointF(x0, LABEL_Y), tr("range.sens_label"))
+
+        counts = self._game.counts_per_360(self._range_sens.value())
+        painter.setFont(ui_font(11))
+        painter.setPen(QColor(theme.TEXT_FAINT))
+        painter.drawText(QPointF(x0 + SENS_W + 14, SENS_TOP + 28),
+                         f"{counts:.0f} counts/360")
 
         if self._notice_key:
             key = self._notice_key
@@ -1512,11 +1570,14 @@ class MainView(QWidget):
             text = tr(key)
         else:
             color = QColor(theme.TEXT_FAINT)
-            sens, _dpi = settings.load_calibration_start()
-            text = tr("range.sens_hint", sens=_format_sens(sens),
-                      game=self._game.name)
+            text = tr("range.sens_hint")
+        painter.setFont(ui_font(11))
         painter.setPen(color)
         painter.drawText(QPointF(x0, RANGE_HINT_Y), text)
+
+        painter.setFont(ui_font(12, QFont.Weight.DemiBold, 1.0))
+        painter.setPen(QColor(theme.ACCENT_HI))
+        painter.drawText(QPointF(panel_x, PANEL_TOP + 30), tr("range.mode_label"))
 
     # ---------- 记录页 ----------
 
