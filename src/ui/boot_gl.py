@@ -8,9 +8,9 @@ boot_gl
 软件版里烤成带透明通道的贴图，再贴到同一台相机下的四边形上，随视角一起倾斜。
 整页只剩窗口四角的圆角遮罩还走 QPainter。
 
-左侧那把枪是 assets/models 下的真实 GLB，由 rifle_model 解成顶点流后按 PBR 画出来：
-Cook-Torrance 高光、两盏灯加半球环境、玻璃材质走透明混合，模型自带的一点点自发光
-当仪表灯。接触阴影是一张烤好的柔和椭圆贴图，压在枪底座那片台面上。
+左侧那把枪是 assets/models 下的真实 GLB，由 rifle_model 解成顶点流后画成全息投影：
+暖橙单色发光体，面内只留极淡的底光，靠菲涅尔轮廓边、水平扫描线与一条向上扫过的
+亮带立出形体，从底座环上投影升起。两遍绘制（先写深度、再按浅层混合）保证透明。
 
 GL 上下文或着色器不可用时抛 BootGLError，由调用方回退到软件版 BootView。
 
@@ -33,12 +33,10 @@ from shiboken6 import VoidPtr
 
 from src.ui import theme
 from src.ui.rifle_model import VERTEX_FLOATS, load_rifle
-from src.ui.splash import BUCKET_COLORS, BUCKET_WIDTHS
 from src.ui.boot_view import (BG_IN, CAM_DIST, CAM_FOCAL, CAM_PITCH_SET, CAM_YAW_SET,
-                              DISC_IN, DISC_SRC, DURATION, DIST, FOCAL,
-                              GUN_IN, GUN_SCALE, GUN_X, GUN_Y, GUN_Z, MARGIN, PANEL_DELAY,
-                              PANEL_DUR, PANEL_T, SKIP_TO, STEP, BootView, _clamp, _ease_out,
-                              _smooth)
+                              DISC_IN, DISC_SRC, DURATION, GUN_IN, GUN_X, GUN_Y, GUN_Z,
+                              MARGIN, PANEL_DELAY, PANEL_DUR, PANEL_T, SKIP_TO, STEP,
+                              BootView, _clamp, _ease_out, _smooth)
 
 # 这台机器上 QOpenGLFunctions 不导出 GL 枚举，直接写数值，省掉一层依赖。
 GL_COLOR_BUFFER_BIT = 0x4000
@@ -52,6 +50,9 @@ GL_ONE_MINUS_SRC_ALPHA = 0x0303
 GL_TRIANGLES = 0x0004
 GL_FLOAT = 0x1406
 GL_UNSIGNED_INT = 0x1405
+GL_LESS = 0x0201
+GL_LEQUAL = 0x0203
+GL_ONE = 0x0001
 
 LIT_STRIDE = 3           # 位置 3
 TEX_STRIDE = 5           # 位置 3 + 纹理坐标 2
@@ -63,18 +64,18 @@ RIFLE_NORMAL_OFFSET = 3 * 4               # 法线在顶点里的字节偏移
 # 于是越界读索引、偶发崩溃。索引缓冲已经挂在 VAO 上，偏移就是一个空指针。
 RIFLE_INDEX_PTR = VoidPtr(0)
 
-# 枪在软版里走的是它自己的一套透视（FOCAL/DIST 把米压到屏幕上），
-# 换到世界空间只要把这段放大比折算成一个常数即可。
-GUN_WORLD = GUN_SCALE * FOCAL / DIST
-
 # ---------- 步枪 ----------
 
-RIFLE_FILE = "m7_rifle.glb"
-# 枪的世界长度。竖放后占的是画面的高度，尺寸按竖直方向取：太高会顶到页眉、
-# 枪托也会穿过底座环，所以比横放时收一档。
-RIFLE_WORLD = 232.0
-# 粒子枪的点云长度约 1.66（模型单位），乘这个系数后屏幕上正好与原来那把模型枪等高
-POINT_GUN_SCALE = 150.0
+# 经典 M4 卡宾枪：提把机匣、护木散热筋、A 字准星、弧形弹匣与伸缩托齐全
+RIFLE_FILE = "m4_rifle.glb"
+# 枪的世界长度：横放后左侧留给枪的横向空间约 400px（1280 宽），再长就顶到中间的圆盘。
+RIFLE_WORLD = 386.0
+# 枪的姿态：枪口朝右、略向镜头转出 3/4 侧面，画面内再抬 8°，露出机匣、弹匣与护木。
+RIFLE_YAW = 0.34
+RIFLE_PITCH = 0.06
+RIFLE_TILT = 8.0
+RIFLE_YAW_SWAY = 0.075   # 稳定后的缓慢呼吸摆动
+RIFLE_PITCH_SWAY = 0.028
 
 # ---------- 驾驶舱背景 ----------
 # 背景是一条朝画面里收的矩形隧道：左墙、顶棚、右墙三面平板，地面不画，所以
@@ -96,26 +97,13 @@ COCKPIT_SHRINK_Y = 0.80
 # 内壁的金属反射率（暖钢／铜那一路）与灯带的颜色，片元里按菲涅尔与环境反射用
 COCKPIT_METAL = (0.74, 0.52, 0.35)
 COCKPIT_LAMPS = (1.00, 0.64, 0.38)
-# 主光与补光挂在镜头坐标系上（右 / 上 / 朝向相机 三轴上的权重）：左上一盏暖白做主光，
-# 右前一盏弱冷光把朝镜头的那侧垫起来，避免整枪读成剪影。灯光跟着镜头走，运镜不跳。
-KEY_LIGHT = (-0.55, 0.78, 0.42)
-FILL_LIGHT = (0.80, 0.12, 0.56)
-# 主光取暖白 #ffd9b8 那一档（1 : 0.851 : 0.722）再乘强度：整枪偏暖，不再发灰发冷
-KEY_COLOR = (4.60, 3.90, 3.30)
-# 冷色补光压得很低、几乎只剩轮廓：只让背光面有一点冷调，不参与照亮主体
-FILL_COLOR = (0.72, 0.85, 1.10)
-# 半球环境只负责把暗部垫出「颜色」而不是「亮度」：枪身 base color 只有 0.1 上下，
-# 环境项给大了整枪就被均匀抬成中灰塑料。现在是「暖白天顶 + 暗灰地面」，
-# 暗面保持深枪灰，亮面留给主光与那两条环境反射带。
-SKY_COLOR = (1.55, 1.05, 0.74)      # 天顶：暖白天光（带一点红，但别把枪整个染成红褐）
-GROUND_COLOR = (0.20, 0.15, 0.13)   # 地面：暗灰的地面反光（不压到全黑，中间调才不会断）
-# 暖色轮廓光：只吃最外侧那一圈掠射面，从红雾里把枪的轮廓勾出来
-RIM_COLOR = (1.05, 0.42, 0.20)
-EXPOSURE = 1.32          # ACES 之前的总曝光：亮面留出余量，暗部靠环境项垫住
-SPEC_SHARPEN = 0.72      # 材质粗糙度的折减：高光更紧一点，才有「产品打光」的锐度
-RIFLE_YAW_BIAS = 0.17     # 默认姿态多转约 10°，机匣右侧面与顶部导轨同时可见
-EMISSIVE_GAIN = 1.7      # 模型自带自发光材质的亮度倍数：0.9 太闷，太小看不出仪表灯
-GLASS_ALPHA = 0.30       # 玻璃材质的基础透明度，边缘高光处会在着色器里抬回实心
+# ---------- 全息投影 ----------
+# 枪不走写实 PBR：整枪按暖橙单色发光体画，颜色与底座环、卡片高光同系。
+# 面内基础亮度、轮廓亮边、扫描亮带的增益都写在片元着色器里，这里只留调的入口。
+HOLO_COLOR = (1.00, 0.66, 0.40)   # 暖橙：比底色亮一档，叠在暗场里像投影光
+HOLO_ALPHA = 0.88                 # 整体不透明度上限
+HOLO_RISE = 74.0                  # 入场起始时枪心比落点低多少（从底座环升上来）
+
 
 # 页眉页脚挂的平面比盘面略远：z 越大，入场运镜时跟着相机摆的幅度越大。
 # 调到 0 附近就几乎与盘面同深，观感最稳；调大能看出层次，但文字会更斜。
@@ -218,9 +206,8 @@ void main() {
 }
 """
 
-# 电影级 PBR：Cook-Torrance GGX 的高光、Smith 几何项、Schlick 菲涅尔；主光暖白、
-# 补光冷色，再叠一层暗红天光 / 近黑地面的半球环境。金属没有漫反射，全靠高光与
-# 环境反射撑体积，所以环境项里也带菲涅尔。最后 ACES 压一遍再转 gamma 2.2。
+# 全息投影：整枪按暖橙单色发光体画，面内只留极淡的底光，明暗全靠菲涅尔轮廓边、
+# 水平扫描线与一条向上扫过的亮带。混色走加色（SRC_ALPHA, ONE），叠在场景上像光膜。
 _FS_RIFLE = """
 #version 330 core
 in vec3 v_world;
@@ -228,114 +215,42 @@ in vec3 v_normal;
 in float v_depth;
 
 uniform vec3 u_base_color;
-uniform float u_metallic;
-uniform float u_roughness;
-uniform vec3 u_emissive;
 uniform float u_alpha;
+uniform float u_time;
 uniform vec3 u_eye;
-uniform vec3 u_key_dir;
-uniform vec3 u_key_color;
-uniform vec3 u_fill_dir;
-uniform vec3 u_fill_color;
-uniform vec3 u_sky;
-uniform vec3 u_ground;
-uniform vec3 u_rim_color;
-uniform float u_exposure;
-uniform float u_sharpen;
 uniform vec3 u_fog_color;
 uniform vec2 u_fog_range;
 uniform float u_fog_amount;
 out vec4 frag_color;
 
-const float PI = 3.14159265359;
-
-// GGX 法线分布：粗糙度的四次方进分母，高光从一粒点扩成一团
-float distribution_ggx(vec3 n, vec3 h, float roughness) {
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float nh = max(dot(n, h), 0.0);
-    float d = nh * nh * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * d * d, 0.0001);
-}
-
-// Smith 几何项：k 取 (r+1)^2/8，光源方向与视线方向各遮蔽一半
-float geometry_smith(float nv, float nl, float roughness) {
-    float r = roughness + 1.0;
-    float k = (r * r) / 8.0;
-    return (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
-}
-
-// Schlick 菲涅尔：掠射角一律趋于全反射
-vec3 fresnel_schlick(float cos_theta, vec3 f0) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
-}
-
 void main() {
-    // 法线直接用模型自带的那一份：导入时已经转过轴、逐顶点归一，朝向是资产本身
-    // 定好的。这里不能拿 gl_FrontFacing 再翻一次——这份模型的三角形环绕方向与
-    // GL 默认的正面判定相反，翻过来会让整枪的法线全部背离镜头。
     vec3 n = normalize(v_normal);
     vec3 v = normalize(u_eye - v_world);
-    float nv = max(dot(n, v), 0.001);
-    vec3 f0 = mix(vec3(0.04), u_base_color, u_metallic);
-    // 粗糙度整体收一档：高光更紧、更亮，画面才有「产品打光」的锐度
-    float roughness = clamp(u_roughness * u_sharpen, 0.045, 1.0);
+    // 这份模型的三角形环绕方向与 GL 默认相反，法线朝里朝外都有：取绝对值，
+    // 正反两面吃同一圈轮廓边光，不会有一面发黑
+    float nv = abs(dot(n, v));
+    float rim = pow(1.0 - clamp(nv, 0.0, 1.0), 2.2);
 
-    vec3 color = vec3(0.0);
-    for (int i = 0; i < 2; i++) {
-        vec3 l = i == 0 ? normalize(u_key_dir) : normalize(u_fill_dir);
-        vec3 radiance = i == 0 ? u_key_color : u_fill_color;
-        float nl = max(dot(n, l), 0.0);
-        if (nl <= 0.0) {
-            continue;
-        }
-        vec3 h = normalize(v + l);
-        vec3 f = fresnel_schlick(max(dot(h, v), 0.0), f0);
-        float d = distribution_ggx(n, h, roughness);
-        float g = geometry_smith(nv, nl, roughness);
-        vec3 specular = (d * g * f) / max(4.0 * nv * nl, 0.0001);
-        vec3 diffuse = (1.0 - f) * (1.0 - u_metallic) * u_base_color / PI;
-        color += (diffuse + specular) * radiance * nl;
-    }
+    // 水平扫描线：4 个世界单位一条（2π/4 = 1.5708），像投影一行行刷新
+    float scan = 0.76 + 0.24 * sin(v_world.y * 1.5708);
+    // 一条亮带每隔 230 单位向上扫一遍，扫过的面整体亮一下
+    float phase = fract((v_world.y - u_time * 95.0) / 230.0);
+    float band = exp(-pow((phase - 0.5) * 6.0, 2.0));
+    // 电源不稳的轻微闪烁：按 x 错开，整片不会一起抖
+    float flicker = 0.93 + 0.07 * sin(u_time * 19.0 + v_world.x * 0.18);
 
-    // 半球环境：镜面部分按「反射方向」采样、漫反射按法线采样。这一步是金属有没有
-    // 体积的关键——只按法线取，一块平面整片都是同一个值，读起来像贴了层纸；
-    // 按反射方向取，明暗会顺着视线在平面上滑动，平面才显出「反光的面」。
-    vec3 refl = reflect(-v, n);
-    vec3 sky_spec = mix(u_ground, u_sky, clamp(refl.y * 0.5 + 0.5, 0.0, 1.0));
-    vec3 sky_diff = mix(u_ground, u_sky, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
-    vec3 rim = f0 + (max(vec3(1.0 - roughness), f0) - f0)
-               * pow(clamp(1.0 - nv, 0.0, 1.0), 5.0);
-    color += sky_spec * rim;
-    color += sky_diff * (u_base_color * 0.55 * (1.0 - u_metallic));
-    // 环境反射带：头顶那盏大灯在金属面上留下的倒影。暗色金属几乎全靠这条亮带
-    // 说明「它是一块反光的面」；没有它，任何深枪灰都会读成哑光的塑料。
-    float band = pow(clamp(dot(refl, vec3(0.0, 0.94, 0.34)), 0.0, 1.0), 8.0);
-    color += u_sky * band * 2.4 * (0.35 + 0.65 * u_metallic);
-    // 侧后方那盏灯箱：在竖直的侧面上扫出一道竖亮条。产品摄影里那圈「反光的边」
-    // 就是它，少了这条，再准的 PBR 也读不出「金属」两个字。
-    float lamp = pow(clamp(dot(refl, vec3(-0.72, 0.30, 0.62)), 0.0, 1.0), 16.0);
-    color += vec3(1.10, 0.86, 0.68) * lamp * 2.2 * (0.30 + 0.70 * u_metallic);
-    // 暖色轮廓光：只吃最外侧那一圈掠射面（七次方比六次方更靠边），
-    // 从红雾里把枪的轮廓勾出一道细边，又不会把机身上的暗部一起抬平
-    color += u_rim_color * pow(clamp(1.0 - nv, 0.0, 1.0), 7.0) * 1.65;
-    color += u_emissive;
+    float glow = (0.28 + rim * 2.10 + band * 1.05) * scan * flicker;
+    vec3 color = u_base_color * glow;
 
-    // 曝光在 ACES 之前：抬一档整体亮度，压暗部仍然由上面那两盏灯决定
-    color *= u_exposure;
-    // ACES 近似：亮部收成暖白而不糊成一片，再转 gamma 2.2 落回显示空间
-    color = clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14),
-                  0.0, 1.0);
-    color = pow(color, vec3(1.0 / 2.2));
+    // 面内透明度压得很低，轮廓与亮带抬亮：读起来是一层光膜，不是实心塑料
+    float alpha = (0.20 + rim * 0.66 + band * 0.22) * scan;
+    alpha = clamp(max(alpha, rim * 0.52), 0.0, 0.94);
+    alpha *= u_alpha;
 
     float fog = clamp((v_depth - u_fog_range.x) / max(1.0, u_fog_range.y - u_fog_range.x),
                       0.0, 1.0);
-    color = mix(color, u_fog_color, fog * u_fog_amount);
-    // 玻璃：整体压低 alpha，但菲涅尔亮的边缘抬回实心，镜片才有一道咬得住的亮边
-    float alpha = u_alpha;
-    if (u_alpha < 0.99) {
-        alpha = mix(u_alpha, 1.0, clamp(max(max(rim.r, rim.g), rim.b) * 1.6, 0.0, 0.85));
-    }
+    color = mix(color, u_fog_color, fog * u_fog_amount * 0.5);
+    alpha *= 1.0 - fog * u_fog_amount * 0.5;
     frag_color = vec4(color, alpha);
 }
 """
@@ -618,7 +533,8 @@ class BootGLView(QOpenGLWidget):
         self._texture_hazard = None
         self._texture_gun_base = None
         self._texture_cockpit = None
-        self._texture_gun_shadow = None
+        self._texture_gun_glow = None
+        self._texture_gun_back = None
         self._texture_chrome = {}
         self._texture_panels = []
         self._texture_face = None
@@ -630,7 +546,6 @@ class BootGLView(QOpenGLWidget):
         self._rifle_opaque = []
         self._rifle_glass = []
         self._rifle_scale = 1.0
-        self._rifle_specks = []
         self._rifle = self._load_rifle()
 
         # 这些四边形在场景里的世界坐标：建尺寸时按稳定机位反解一次，之后跟着相机动
@@ -638,7 +553,8 @@ class BootGLView(QOpenGLWidget):
         self._hazard_span = 1.0
         self._chrome_quads = {}
         self._gun_base_quad = []
-        self._gun_shadow_quad = []
+        self._gun_glow_quad = []
+        self._gun_back_quad = []
         # 隧道是量在相机空间里的顶点流（位置 + uv），只建一次，逐帧只改纵深
         self._tunnel_base = []
 
@@ -647,8 +563,6 @@ class BootGLView(QOpenGLWidget):
         # 只含投影、不含 view 的一组矩阵：背景隧道拿它画，才不跟相机一起动
         self._mvp_fixed = QMatrix4x4()
         self._eye = QVector3D()
-        self._key_dir = QVector3D(-0.5, 0.7, 0.5)
-        self._fill_dir = QVector3D(0.8, 0.2, -0.5)
         self._fog_color = QVector3D(0.039, 0.019, 0.024)
         self._fog_range = QVector2D(CAM_DIST, CAM_DIST * 1.9)
         self._fog_amount = 0.38
@@ -809,7 +723,6 @@ class BootGLView(QOpenGLWidget):
             return None
         if rifle.length > 0.0:
             self._rifle_scale = RIFLE_WORLD / rifle.length
-        self._rifle_specks = rifle.point_cloud()
         vertices = sum(len(part.vertices) // VERTEX_FLOATS for part in rifle.parts)
         print(f"[boot] 步枪模型：{len(rifle.parts)} 个零件 / {vertices} 顶点 / "
               f"{rifle.length:.2f} m")
@@ -847,10 +760,8 @@ class BootGLView(QOpenGLWidget):
                 "u_mvp", "u_tint", "u_alpha", "u_time", "u_band", "u_metal", "u_lamps",
                 "u_fog_color", "u_fog_range", "u_fog_amount", "u_tex"))
             self._loc_rifle = self._locations(self._program_rifle, (
-                "u_mvp", "u_model", "u_view", "u_base_color", "u_metallic", "u_roughness",
-                "u_emissive", "u_alpha", "u_eye", "u_key_dir", "u_key_color", "u_fill_dir",
-                "u_fill_color", "u_sky", "u_ground", "u_rim_color", "u_exposure",
-                "u_sharpen", "u_fog_color", "u_fog_range", "u_fog_amount"))
+                "u_mvp", "u_model", "u_view", "u_base_color", "u_alpha", "u_time",
+                "u_eye", "u_fog_color", "u_fog_range", "u_fog_amount"))
             self._loc_screen = self._locations(self._program_screen, (
                 "u_cam", "u_res", "u_cells", "u_aspect", "u_time", "u_fade", "u_grid"))
             self._vao_lit, self._vbo_lit = self._make_layout(
@@ -882,20 +793,9 @@ class BootGLView(QOpenGLWidget):
                                                  QVector3D(*COCKPIT_LAMPS))
             self._program_tunnel.release()
             self._program_rifle.bind()
-            # 灯光与环境：主光暖白、补光偏冷，天顶暗红、地面近黑。都是静态值，
-            # 每帧只重算方向（方向挂在镜头上，运镜时要跟着转）
-            self._program_rifle.setUniformValue(self._loc_rifle["u_key_color"],
-                                                QVector3D(*KEY_COLOR))
-            self._program_rifle.setUniformValue(self._loc_rifle["u_fill_color"],
-                                                QVector3D(*FILL_COLOR))
-            self._program_rifle.setUniformValue(self._loc_rifle["u_sky"],
-                                                QVector3D(*SKY_COLOR))
-            self._program_rifle.setUniformValue(self._loc_rifle["u_ground"],
-                                                QVector3D(*GROUND_COLOR))
-            self._program_rifle.setUniformValue(self._loc_rifle["u_rim_color"],
-                                                QVector3D(*RIM_COLOR))
-            self._set_float(self._loc_rifle["u_exposure"], EXPOSURE)
-            self._set_float(self._loc_rifle["u_sharpen"], SPEC_SHARPEN)
+            # 全息只有静态颜色与雾：逐帧的变化量（u_time / u_alpha）画枪时再下发
+            self._program_rifle.setUniformValue(self._loc_rifle["u_base_color"],
+                                                QVector3D(*HOLO_COLOR))
             self._program_rifle.setUniformValue(self._loc_rifle["u_fog_color"],
                                                 self._fog_color)
             self._program_rifle.setUniformValue(self._loc_rifle["u_fog_range"],
@@ -1023,8 +923,10 @@ class BootGLView(QOpenGLWidget):
             self._texture_hazard.destroy()
         if self._texture_gun_base is not None:
             self._texture_gun_base.destroy()
-        if self._texture_gun_shadow is not None:
-            self._texture_gun_shadow.destroy()
+        if self._texture_gun_glow is not None:
+            self._texture_gun_glow.destroy()
+        if self._texture_gun_back is not None:
+            self._texture_gun_back.destroy()
         if self._texture_cockpit is not None:
             self._texture_cockpit.destroy()
         for texture in self._texture_chrome.values():
@@ -1035,7 +937,8 @@ class BootGLView(QOpenGLWidget):
         self._texture_hazard = self._make_texture(
             self._hazard_image(), QOpenGLTexture.WrapMode.Repeat)
         self._texture_gun_base = self._gun_base_image()
-        self._texture_gun_shadow = self._make_texture(self._gun_shadow_image())
+        self._texture_gun_glow = self._make_texture(self._gun_glow_image())
+        self._texture_gun_back = self._make_texture(self._gun_back_image())
         # 舱壁靠 Repeat 平铺分块
         self._texture_cockpit = self._make_texture(
             self._cockpit_image(), QOpenGLTexture.WrapMode.Repeat)
@@ -1196,11 +1099,11 @@ class BootGLView(QOpenGLWidget):
         return self._make_texture(self._bake_layer(rect, paint))
 
     @staticmethod
-    def _gun_shadow_image():
-        """接触阴影：一团方形画布上的柔和椭圆，贴到台面上把枪「压」住。
+    def _gun_back_image():
+        """枪身后的一块暗底：中心压暗、边缘淡到全透明。
 
-        画布做成方的，铺到那块扁四边形上时被拉成椭圆；圆的边缘一路淡到全透明，
-        底下没有硬边，看上去才是落在台面上的影子而不是一块黑贴纸。
+        隧道壁上的灯带从全息枪后面穿过去会把扫描线切花；垫一层暗底把背后
+        那片壁面压稳，全息的亮边与扫描线才立得住。
         """
         side = 128
         image = QImage(side, side, QImage.Format.Format_RGBA8888)
@@ -1208,12 +1111,31 @@ class BootGLView(QOpenGLWidget):
         painter = QPainter(image)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
-        shadow = QRadialGradient(QPointF(side * 0.5, side * 0.5), side * 0.5)
-        shadow.setColorAt(0.0, QColor(0, 0, 0, 236))
-        shadow.setColorAt(0.42, QColor(3, 1, 1, 186))
-        shadow.setColorAt(0.74, QColor(5, 2, 2, 78))
-        shadow.setColorAt(1.0, QColor(5, 2, 2, 0))
-        painter.setBrush(shadow)
+        shade = QRadialGradient(QPointF(side * 0.5, side * 0.5), side * 0.5)
+        shade.setColorAt(0.0, QColor(5, 3, 2, 178))
+        shade.setColorAt(0.55, QColor(5, 3, 2, 128))
+        shade.setColorAt(0.82, QColor(5, 3, 2, 46))
+        shade.setColorAt(1.0, QColor(5, 3, 2, 0))
+        painter.setBrush(shade)
+        painter.drawEllipse(QPointF(side * 0.5, side * 0.5), side * 0.5, side * 0.5)
+        painter.end()
+        return image
+
+    @staticmethod
+    def _gun_glow_image():
+        """枪身后的一团暖色底光：把深色枪身从隧道底纹里托出来，边缘淡到全透明。"""
+        side = 256
+        image = QImage(side, side, QImage.Format.Format_RGBA8888)
+        image.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        glow = QRadialGradient(QPointF(side * 0.5, side * 0.5), side * 0.5)
+        glow.setColorAt(0.0, QColor(236, 142, 76, 52))
+        glow.setColorAt(0.4, QColor(202, 106, 54, 30))
+        glow.setColorAt(0.74, QColor(128, 58, 28, 9))
+        glow.setColorAt(1.0, QColor(60, 24, 12, 0))
+        painter.setBrush(glow)
         painter.drawEllipse(QPointF(side * 0.5, side * 0.5), side * 0.5, side * 0.5)
         painter.end()
         return image
@@ -1250,8 +1172,8 @@ class BootGLView(QOpenGLWidget):
             return
         try:
             for name in ("_texture_face", "_texture_white", "_texture_hazard",
-                         "_texture_gun_base", "_texture_gun_shadow",
-                         "_texture_cockpit"):
+                         "_texture_gun_base", "_texture_gun_glow",
+                         "_texture_gun_back", "_texture_cockpit"):
                 texture = getattr(self, name, None)
                 if texture is not None:
                     # 上下文可能已经销毁过一次，二次 destroy 会抛 libshiboken 异常
@@ -1364,27 +1286,9 @@ class BootGLView(QOpenGLWidget):
         # 背景隧道用的一组：只有投影，没有 view。顶点本来就量在相机空间里，
         # 拿这组矩阵画出来的背景不随相机呼吸与拖动晃动
         self._mvp_fixed = shift * projection
-        # 相机落在世界里哪个点：PBR 的镜面项要用视线方向反推
+        # 相机落在世界里哪个点：全息的菲涅尔要用视线方向反推
         inverse, _ok = view.inverted()
         self._eye = inverse.map(QVector3D(0.0, 0.0, 0.0))
-        self._key_dir, self._fill_dir = self._light_dirs()
-
-    def _light_dirs(self):
-        """把镜头坐标系里的「左上」「右后」折成世界方向。
-
-        相机右轴 / 上轴 / 朝向相机都可以从当前的 yaw、pitch 直接写出来，
-        灯光挂在镜头上，运镜时光影关系才不会跟着场景一起歪。
-        """
-        ca, sa = math.cos(self._cam_yaw), math.sin(self._cam_yaw)
-        cb, sb = math.cos(self._cam_pitch), math.sin(self._cam_pitch)
-        right = QVector3D(ca, 0.0, -sa)
-        up = QVector3D(sa * sb, cb, ca * sb)
-        toward = QVector3D(-sa * cb, sb, -ca * cb)
-
-        def fold(weights):
-            return (right * weights[0] + up * weights[1] + toward * weights[2]).normalized()
-
-        return fold(KEY_LIGHT), fold(FILL_LIGHT)
 
     def _paint_scene(self):
         gl = self._gl
@@ -1408,12 +1312,13 @@ class BootGLView(QOpenGLWidget):
         gl.glDepthMask(True)
         self._paint_disc()
         self._paint_panels()
+        self._paint_gun_back()
+        self._paint_gun_glow()
         self._paint_gun()
 
         # 贴图层都是薄片：深度测试照做（会被前面的几何挡住），但不写深度
         gl.glDepthMask(False)
         self._paint_hazard()
-        self._paint_gun_shadow()
         self._paint_gun_base()
         gl.glDepthMask(True)
 
@@ -1589,22 +1494,35 @@ class BootGLView(QOpenGLWidget):
             self._draw_texture(texture, quad,
                                QColor(255, 255, 255, int(255 * alpha)), 1.0)
 
-    def _paint_gun_shadow(self):
-        """接触阴影：枪底座那片台面上压一团柔和的椭圆，枪才像浮在台面上。
-
-        阴影比底座环先画：环与刻度压在阴影上，两者叠在一起才是「有落影的全息台」。
-        """
-        texture = self._texture_gun_shadow
-        quad = self._gun_shadow_quad
+    def _paint_gun_back(self):
+        """枪身后的暗底：先压在隧道壁前面，给全息一个稳的衬底，不写深度。"""
+        texture = self._texture_gun_back
+        quad = self._gun_back_quad
         if texture is None or len(quad) < 4:
             return
         appear = _smooth(_clamp((self._t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
         if appear <= 0.001:
             return
-        # 跟着枪一起起伏：枪抬高时影子略微散开淡下去，落地时收拢变实
-        bob = math.sin(self._t * 0.9) * 0.5 + 0.5
+        gl = self._gl
+        gl.glDepthMask(False)
         self._draw_texture(texture, quad,
-                           QColor(255, 255, 255, int(255 * appear * (0.82 + 0.12 * bob))), 0.86)
+                           QColor(255, 255, 255, int(255 * appear)), 0.9)
+        gl.glDepthMask(True)
+
+    def _paint_gun_glow(self):
+        """枪身后的暖色底光：贴在枪所在平面之后，随相机一起摆，不写深度。"""
+        texture = self._texture_gun_glow
+        quad = self._gun_glow_quad
+        if texture is None or len(quad) < 4:
+            return
+        appear = _smooth(_clamp((self._t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
+        if appear <= 0.001:
+            return
+        gl = self._gl
+        gl.glDepthMask(False)
+        self._draw_texture(texture, quad,
+                           QColor(255, 255, 255, int(255 * appear)), 0.35)
+        gl.glDepthMask(True)
 
     def _paint_gun_base(self):
         """枪的底座：椭圆环与微粒是一张贴图，贴在枪所在的那层平面上。"""
@@ -1712,100 +1630,46 @@ class BootGLView(QOpenGLWidget):
         _quad(out, back[0], back[1], back[2], back[3])
 
     def _paint_gun(self):
-        """左侧悬浮步枪：与启动页同款的粒子点云，竖放、随相机摆动。
-
-        真实 GLB 那把虽然质感好，但这一页其余元素都是粒子与贴图，混在一起很突兀；
-        换回点云后整页的笔触才统一。
-        """
+        """左侧悬浮步枪：真实 GLB 画成全息投影，横放 3/4 侧面、随相机摆动。"""
         appear = _smooth(_clamp((self._t - GUN_IN[0]) / (GUN_IN[1] - GUN_IN[0])))
         if appear <= 0.001:
             return
-        model = self._rifle_matrix(appear, scale=POINT_GUN_SCALE)
-        self._paint_gun_particles(model, appear)
-
-    def _paint_gun_particles(self, model, appear):
-        """把点云按模型矩阵摆进场景：与启动页同一套分档（一处一颗，不再抽稀）。
-
-        方片在世界上是轴对齐的（不随枪倾），投到屏幕上仍是正的颗粒。粗细与颜色
-        直接取启动页的 BUCKET_WIDTHS / BUCKET_COLORS，并按同样的比例换算出方片
-        半径，两个动画的颗粒手感才对得上。
-        """
-        points = getattr(self._soft, "_gun_points", ())
-        if not points:
-            return
-        count = len(BUCKET_COLORS)
-        buckets = [[] for _ in range(count)]
-        for index, (x, y, z, tone) in enumerate(points):
-            bucket = int(_clamp(tone) * (count - 1) + 0.5)
-            # 颗粒收细一档：笔宽按 0.52 折，取一半当半边长
-            half = BUCKET_WIDTHS[bucket] * 0.52 * 0.5
-            point = model.map(QVector3D(x, y, z))
-            px, py, pz = point.x(), point.y(), point.z()
-            # 每颗再补一颗错开的细点：点没有变多，可颗粒细了以后覆盖不会空，
-            # 看上去是一层更细的网而不是稀拉拉的粗点
-            jitter_x = math.sin(index * 12.9898) * half * 1.5
-            jitter_y = math.cos(index * 78.233) * half * 1.5
-            target = buckets[bucket]
-            for ox, oy in ((0.0, 0.0), (jitter_x, jitter_y)):
-                cx, cy = px + ox, py + oy
-                target.extend((
-                    cx - half, cy - half, pz, 0.5, 0.5,
-                    cx + half, cy - half, pz, 0.5, 0.5,
-                    cx + half, cy + half, pz, 0.5, 0.5,
-                    cx - half, cy - half, pz, 0.5, 0.5,
-                    cx + half, cy + half, pz, 0.5, 0.5,
-                    cx - half, cy + half, pz, 0.5, 0.5))
-        for verts, color in zip(buckets, BUCKET_COLORS):
-            if not verts:
-                continue
-            r, g, b, alpha = color
-            self._begin_lit((r / 255.0, g / 255.0, b / 255.0),
-                            alpha=alpha / 255.0 * 0.95 * appear)
-            self._draw(self._program_tex, self._vao_tex, self._vbo_tex, verts,
-                       TEX_STRIDE, GL_TRIANGLES)
-            self._end_lit()
+        model = self._rifle_matrix(appear)
+        self._paint_rifle_model(model, appear)
 
     def _rifle_matrix(self, appear, scale=None):
-        """枪的姿态：入场从左侧滑进来、机头略偏，落定后回正，之后只做呼吸摆动。
+        """枪的姿态：入场从底座环里升上来，落定后只做呼吸摆动。
 
-        矩阵按软版 place 的顺序搭：先抵消镜头倾角，再叠枪自己的俯仰与偏航，最后
+        矩阵顺序照软版：先抵消镜头倾角，再叠枪自己的俯仰、偏航与画面内倾角，最后
         平移到 GUN_X/GUN_Y/GUN_Z。QMatrix4x4 是右乘，写下来的先后就是作用顺序。
         """
         settle = _smooth(_clamp((self._t - 0.55) / 2.0))
-        # RIFLE_YAW_BIAS 让默认姿态离开正侧视角：机匣右侧面与顶部导轨同时可见
-        yaw = (-1.02 + 0.70 * settle + 0.132 * math.sin(self._t * 0.54) + self._yaw
-               + RIFLE_YAW_BIAS)
-        pitch = 0.22 - 0.06 * settle + 0.034 * math.sin(self._t * 0.35 + 1.1) + self._pitch
-        entry = 1.0 - _ease_out(appear)
+        yaw = (RIFLE_YAW + 0.10 * (1.0 - settle)
+               + RIFLE_YAW_SWAY * math.sin(self._t * 0.54) + self._yaw)
+        pitch = (RIFLE_PITCH + RIFLE_PITCH_SWAY * math.sin(self._t * 0.35 + 1.1)
+                 + self._pitch)
+        rise = 1.0 - _ease_out(appear)
         bob = 4.0 * math.sin(self._t * 0.9)
 
         matrix = QMatrix4x4()
-        matrix.translate(GUN_X - entry * 170.0, GUN_Y - bob, GUN_Z)
+        matrix.translate(GUN_X, GUN_Y - bob - rise * HOLO_RISE, GUN_Z)
         matrix.rotate(-math.degrees(self._cam_yaw), 0.0, 1.0, 0.0)
         matrix.rotate(-math.degrees(self._cam_pitch), 1.0, 0.0, 0.0)
         matrix.rotate(math.degrees(pitch), 1.0, 0.0, 0.0)
-        # 入场那一下枪口朝里偏一点，落定时回正，比纯平移更有「摆到位」的感觉
-        matrix.rotate(math.degrees(yaw + 0.42 * entry), 0.0, 1.0, 0.0)
-        # 竖放：导入时已经把枪口转到 +X、上方留给 +Y，所以竖起来是绕 Z 轴（视线
-        # 方向）转 +90°，枪口朝上。这一步比 yaw 更靠近顶点，等于「先把枪立正，
-        # 再绕竖轴转」——拖动时整枪是立着打转，而不是躺下来翻个身。
-        matrix.rotate(90.0, 0.0, 0.0, 1.0)
-        matrix.scale(self._rifle_scale if scale is None else scale)
+        matrix.rotate(math.degrees(yaw), 0.0, 1.0, 0.0)
+        # 横放：导入时枪口已经指向 +X，绕视线方向抬 8°，枪身斜着朝右上。
+        matrix.rotate(RIFLE_TILT, 0.0, 0.0, 1.0)
+        base = self._rifle_scale if scale is None else scale
+        # 升起的同时由小到原大展开，像投影把图像「撑」出来
+        matrix.scale(base * (0.88 + 0.12 * appear))
         return matrix
 
-    def _set_material(self, material, alpha):
-        """把一份材质摊成 uniform：颜色、金属度、粗糙度、自发光与透明度。"""
-        program = self._program_rifle
-        loc = self._loc_rifle
-        program.setUniformValue(loc["u_base_color"], QVector3D(*material.base_color))
-        program.setUniformValue(loc["u_emissive"],
-                                QVector3D(*material.emissive) * EMISSIVE_GAIN)
-        self._set_float(loc["u_metallic"], material.metallic)
-        self._set_float(loc["u_roughness"], material.roughness)
-        self._set_float(loc["u_alpha"], alpha)
-
     def _paint_rifle_model(self, model, appear):
-        """逐零件一次 draw call：不透明的先画，玻璃的放到最后混合。"""
+        """全息投影两遍画：先只写深度，再按浅层加色混合。
+
+        透明面若边画边混，同一零件的背面与内部零件会互相穿透；先把离镜头最近
+        的一层深度钉进深度缓冲，第二遍用 GL_LEQUAL 只让这层表面着色。
+        """
         gl = self._gl
         program = self._program_rifle
         loc = self._loc_rifle
@@ -1814,48 +1678,30 @@ class BootGLView(QOpenGLWidget):
         program.setUniformValue(loc["u_model"], model)
         program.setUniformValue(loc["u_view"], self._view)
         program.setUniformValue(loc["u_eye"], self._eye)
-        program.setUniformValue(loc["u_key_dir"], self._key_dir)
-        program.setUniformValue(loc["u_fill_dir"], self._fill_dir)
+        self._set_float(loc["u_time"], self._t)
+        self._set_float(loc["u_alpha"], appear * HOLO_ALPHA)
+        parts = self._rifle_opaque + self._rifle_glass
 
-        for vao, _vbo, _ebo, count, material in self._rifle_opaque:
-            self._set_material(material, appear)
+        gl.glDepthMask(True)
+        gl.glColorMask(False, False, False, False)
+        for vao, _vbo, _ebo, count, _material in parts:
             vao.bind()
             gl.glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, RIFLE_INDEX_PTR)
             vao.release()
 
-        if self._rifle_glass:
-            # 玻璃：不写深度，按 alpha 混到已经画好的枪身上
-            gl.glDepthMask(False)
-            for vao, _vbo, _ebo, count, material in self._rifle_glass:
-                self._set_material(material, appear * GLASS_ALPHA)
-                vao.bind()
-                gl.glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, RIFLE_INDEX_PTR)
-                vao.release()
-            gl.glDepthMask(True)
+        gl.glColorMask(True, True, True, True)
+        gl.glDepthMask(False)
+        gl.glDepthFunc(GL_LEQUAL)
+        # 全息靠加色叠光：src.a 当亮度系数，亮处往上叠，暗部保持背景透出来
+        gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+        for vao, _vbo, _ebo, count, _material in parts:
+            vao.bind()
+            gl.glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, RIFLE_INDEX_PTR)
+            vao.release()
+        gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        gl.glDepthFunc(GL_LESS)
+        gl.glDepthMask(True)
         program.release()
-
-    def _paint_gun_sparks(self, model, appear):
-        """点缀：一小把粒子贴着枪身飘，等枪落定后才显出来，压得很淡。"""
-        spark = _smooth(_clamp((self._t - 0.9) / 0.7)) * appear
-        if spark <= 0.01 or not self._rifle_specks:
-            return
-        program = self._program_tex
-        loc = self._loc_tex
-        self._begin_lit((0.0, 0.0, 0.0), alpha=spark)
-        specks = []
-        for index, (x, y, z) in enumerate(self._rifle_specks):
-            drift = 0.010 * math.sin(self._t * 1.3 + index * 0.7)
-            point = model.map(QVector3D(x, y + drift, z))
-            size = 0.9 + 0.5 * (0.5 + 0.5 * math.sin(self._t * 2.1 + index))
-            px, py, pz = point.x(), point.y(), point.z()
-            specks.extend((
-                px - size, py - size, pz, 0.5, 0.5, px + size, py - size, pz, 0.5, 0.5,
-                px + size, py + size, pz, 0.5, 0.5, px - size, py - size, pz, 0.5, 0.5,
-                px + size, py + size, pz, 0.5, 0.5, px - size, py + size, pz, 0.5, 0.5))
-        program.setUniformValue(loc["u_tint"],
-                                QColor(240, 170, 122, int(255 * spark * 0.22)))
-        self._draw(program, self._vao_tex, self._vbo_tex, specks, TEX_STRIDE, GL_TRIANGLES)
-        self._end_lit()
 
     def _begin_lit(self, color, far=None, alpha=1.0, anchor=(0.0, 0.0, 0.0),
                    span=1.0, normal=(0.0, 0.0, -1.0)):
@@ -2001,11 +1847,12 @@ class BootGLView(QOpenGLWidget):
         anchor_x, anchor_y = self._gun_base_anchor()
         self._gun_base_quad = self._plane_quad(
             QRectF(anchor_x - 184.0, anchor_y - 34.0, 368.0, 68.0), GUN_Z + 6.0)
-        # 接触阴影要贴在枪身正下方，不是底座环那儿：底座环的落点比枪心低 118px，
-        # 以它为基准影子会飘到台面外，看上去像一块独立的黑斑
+        # 枪心在底座环上方 118px；底光铺在枪身后方，衬出全息的轮廓与光膜
         gun_y = anchor_y - 118.0
-        self._gun_shadow_quad = self._plane_quad(
-            QRectF(anchor_x - 212.0, gun_y + 4.0, 424.0, 80.0), GUN_Z + 10.0)
+        self._gun_glow_quad = self._plane_quad(
+            QRectF(anchor_x - 310.0, gun_y - 200.0, 620.0, 400.0), GUN_Z + 46.0)
+        self._gun_back_quad = self._plane_quad(
+            QRectF(anchor_x - 300.0, gun_y - 190.0, 600.0, 380.0), GUN_Z + 40.0)
 
         # 隧道：左墙 / 顶棚 / 右墙三面平板，整段动画里截面朝中心一路收
         self._tunnel_base = self._tunnel_vertices()
@@ -2077,7 +1924,7 @@ class BootGLView(QOpenGLWidget):
         """从本页推进到主界面：把本页最后一帧截图推近、淡出，中心炸一团暖光。
 
         不能像以前那样交给软件版重画：软件版的背景是 2D 烤好的图，跟这里的真
-        3D 舱壁与竖放粒子枪差得太远，交接那一瞬间画面会明显跳一下。
+        3D 舱壁与全息步枪差得太远，交接那一瞬间画面会明显跳一下。
         """
         p = _clamp(progress)
         shot = self._push_shot

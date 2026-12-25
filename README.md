@@ -128,6 +128,7 @@ docs/                 README 界面截图
 ## 致谢与许可
 
 - 3D 模型素材来自 [3DAssets.dev](https://3dassets.dev)（CC0 1.0）：*FPS Guns and Shooting Range*、*Mega Weapon Pack*、*Machine Shop and Factory Hall*。
+- 开机自检页的步枪模型 “M4” 由 Kristian M 制作（[Poly Pizza](https://poly.pizza/m/9c_2lPvKB8u)，CC BY 3.0）。
 - 手枪模型 “TTI G34” 由 nebula075 制作（[Sketchfab](https://skfb.ly/p7SpB)，CC BY 4.0）。
 - 使用 [Python](https://www.python.org/)、[Panda3D](https://www.panda3d.org/)、[PySide6 / Qt](https://www.qt.io/)、[Nuitka](https://nuitka.net/) 构建。
 - 本项目基于 **GNU General Public License v3.0 or later** 发布，详见 [LICENSE](LICENSE)；完整致谢名单见程序内「设置 → 致谢」。

@@ -15,6 +15,7 @@ from direct.gui.OnscreenImage import OnscreenImage
 from direct.gui.OnscreenText import OnscreenText
 from panda3d.core import PNMImage, SamplerState, TextNode, Texture, TransparencyAttrib
 
+from src.range.crosshair_nodes import Crosshair
 from src.range.strings import text as tr_text
 
 REF_HEIGHT = 900.0
@@ -24,7 +25,6 @@ ACCENT = (0.922, 0.659, 0.439, 1.0)
 BONE = (0.941, 0.918, 0.878, 0.96)
 DIM = (0.588, 0.616, 0.659, 0.92)
 HINT = (0.690, 0.714, 0.753, 0.88)
-INK = (0.010, 0.012, 0.016, 0.72)
 
 # 字号（在 900 像素参考屏高下的 cap height 约为 scale * 300 像素）
 S_KICKER = 0.037
@@ -38,14 +38,7 @@ ROW_YS = (106.0, 133.0, 160.0, 187.0, 214.0, 241.0)
 ROW_KEYS = ("row_sens", "row_counts", "row_bullet", "row_shots", "row_hits",
             "row_accuracy")
 
-# 准星（参考像素）
-GAP = 7.0
-REACH = 18.0
-THICK = 2.0
-HIT_GAP = 13.0
-HIT_REACH = 26.0
 HIT_DURATION = 0.24
-CROSS_COLOR = (0.96, 0.94, 0.89)
 
 _DRAW_ORDER = 100  # 高于暗角后期（fixed, 80）
 
@@ -143,15 +136,9 @@ class RangeHud:
                                 y(REF_HEIGHT - 42.0), S_HINT, HINT,
                                 hint_font, TextNode.ALeft)
 
-        # ---------- 准星：四条线段 + 中心点，深色描边垫底 ----------
-        self._outline = [self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), INK)
-                         for _ in range(4)]
-        self._bars = [self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0),
-                                  CROSS_COLOR + (1.0,)) for _ in range(4)]
-        self._dot = self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0),
-                                CROSS_COLOR + (1.0,))
+        # ---------- 准星：样式与颜色来自 [crosshair] 配置 ----------
+        self._crosshair = Crosshair(self._image)
         self._hit_at = None
-        self._layout_crosshair(0.0)
 
     # ---------- 构建小工具 ----------
 
@@ -184,43 +171,11 @@ class RangeHud:
     # ---------- 准星 ----------
 
     def _layout_crosshair(self, pulse):
-        gap = GAP + (HIT_GAP - GAP) * pulse
-        reach = REACH + (HIT_REACH - REACH) * pulse
-        length = reach - gap
-        offset = (gap + reach) * 0.5
-        for index, quad in enumerate(self._bars):
-            outline = self._outline[index]
-            if index < 2:
-                sign = -1.0 if index == 0 else 1.0
-                cx, cz = sign * offset * PX, 0.0
-                w, h = length * PX, THICK * PX
-                ow, oh = (length + 2.0) * PX, (THICK + 2.0) * PX
-            else:
-                sign = -1.0 if index == 2 else 1.0
-                cx, cz = 0.0, sign * offset * PX
-                w, h = THICK * PX, length * PX
-                ow, oh = (THICK + 2.0) * PX, (length + 2.0) * PX
-            quad.setPos(cx, 0.0, cz)
-            quad.setScale(w * 0.5, 1.0, h * 0.5)
-            outline.setPos(cx, 0.0, cz)
-            outline.setScale(ow * 0.5, 1.0, oh * 0.5)
-
-        r = CROSS_COLOR[0] + (ACCENT[0] - CROSS_COLOR[0]) * pulse
-        g = CROSS_COLOR[1] + (ACCENT[1] - CROSS_COLOR[1]) * pulse
-        b = CROSS_COLOR[2] + (ACCENT[2] - CROSS_COLOR[2]) * pulse
-        for node in (*self._bars, self._dot):
-            node.setColor(r, g, b, 1.0)
-        dot_half = 1.0 * PX
-        self._dot.setPos(0.0, 0.0, 0.0)
-        self._dot.setScale(dot_half, 1.0, dot_half)
+        self._crosshair.refresh(pulse)
 
     def set_crosshair_visible(self, visible):
         """打开菜单时隐藏准星，回到 3D 时恢复。"""
-        for node in (*self._outline, *self._bars, self._dot):
-            if visible:
-                node.show()
-            else:
-                node.hide()
+        self._crosshair.set_visible(visible)
 
     def hit_feedback(self, now):
         """命中时准星张开一下并转为强调色，随后收回。"""

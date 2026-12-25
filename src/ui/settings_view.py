@@ -1,6 +1,7 @@
 """
 settings_view
-设置页·常规：语言偏好切换（跟随系统 / 简体中文 / English）与“跳过载入动画”开关，与“关于”页同级并列。
+设置页·常规：语言偏好切换（跟随系统 / 简体中文 / English）与“跳过载入动画”开关，
+与“准星 / 关于 / 致谢”页同级并列。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
@@ -16,7 +17,7 @@ from src.ui.widgets import SegmentedControl, ToggleSwitch, ui_font
 
 
 class SettingsView(SettingsPage):
-    """设置页：左侧栏“常规 / 关于”同级导航，常规页内为语言偏好分段选择。"""
+    """设置页：左侧栏“常规 / 准星 / 关于 / 致谢”同级导航，常规页内为语言偏好分段选择。"""
 
     language_changed = Signal(str)
 

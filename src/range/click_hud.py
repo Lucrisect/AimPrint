@@ -16,8 +16,8 @@ from panda3d.core import (Geom, GeomNode, GeomTriangles, GeomVertexData,
                           SamplerState, TextNode, Texture, TransparencyAttrib)
 
 from src.range.clicker import CLICK_TIERS, DEFAULT_CLICK_COUNT, M_YAW
-from src.range.hud import (ACCENT, BONE, CROSS_COLOR, DIM, GAP, HINT, INK,
-                           PX, REACH, REF_HEIGHT, THICK)
+from src.range.crosshair_nodes import Crosshair
+from src.range.hud import ACCENT, BONE, DIM, HINT, PX, REF_HEIGHT
 from src.range.strings import text as tr_text
 
 FAINT = (0.420, 0.450, 0.500, 0.80)
@@ -58,8 +58,6 @@ RADAR_FILL = (ACCENT[0], ACCENT[1], ACCENT[2], 0.20)
 RADAR_LINE = (0.98, 0.72, 0.48, 0.95)
 
 HIT_DURATION = 0.24
-HIT_GAP = 13.0
-HIT_REACH = 26.0
 
 # 控件样式取自主界面设置页的分段控件（src/ui/widgets.py SegmentedControl）
 CTRL_RADIUS = 11.0
@@ -341,14 +339,8 @@ class ClickHud:
         self._prompt_main.hide()
         self._prompt_sub.hide()
 
-        # ---------- 准星：四条线段 + 中心点，深色描边垫底 ----------
-        self._outline = [self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), INK)
-                         for _ in range(4)]
-        self._bars = [self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0),
-                                  CROSS_COLOR + (1.0,)) for _ in range(4)]
-        self._dot = self._image((0.0, 0.0, 0.0), (1.0, 1.0, 1.0),
-                                CROSS_COLOR + (1.0,))
-        self._layout_crosshair(0.0, hot=False)
+        # ---------- 准星：样式与颜色来自 [crosshair] 配置 ----------
+        self._crosshair = Crosshair(self._image)
 
     # ---------- 构建小工具 ----------
 
@@ -413,32 +405,7 @@ class ClickHud:
     # ---------- 准星 ----------
 
     def _layout_crosshair(self, pulse, hot=False):
-        gap = GAP + (HIT_GAP - GAP) * pulse
-        reach = REACH + (HIT_REACH - REACH) * pulse
-        length = reach - gap
-        offset = (gap + reach) * 0.5
-        for index, quad in enumerate(self._bars):
-            outline = self._outline[index]
-            if index < 2:
-                sign = -1.0 if index == 0 else 1.0
-                cx, cz = sign * offset * PX, 0.0
-                w, h = length * PX, THICK * PX
-                ow, oh = (length + 2.0) * PX, (THICK + 2.0) * PX
-            else:
-                sign = -1.0 if index == 2 else 1.0
-                cx, cz = 0.0, sign * offset * PX
-                w, h = THICK * PX, length * PX
-                ow, oh = (THICK + 2.0) * PX, (length + 2.0) * PX
-            quad.setPos(cx, 0.0, cz)
-            quad.setScale(w * 0.5, 1.0, h * 0.5)
-            outline.setPos(cx, 0.0, cz)
-            outline.setScale(ow * 0.5, 1.0, oh * 0.5)
-        color = ACCENT if (hot or pulse > 0.0) else CROSS_COLOR + (1.0,)
-        for node in (*self._bars, self._dot):
-            node.setColor(*color)
-        dot_half = 1.0 * PX
-        self._dot.setPos(0.0, 0.0, 0.0)
-        self._dot.setScale(dot_half, 1.0, dot_half)
+        self._crosshair.refresh(pulse, hot)
 
     def set_crosshair_hot(self, hot):
         hot = bool(hot)
@@ -449,11 +416,7 @@ class ClickHud:
 
     def set_crosshair_visible(self, visible):
         """打开菜单时隐藏准星，回到 3D 时恢复。"""
-        for node in (*self._outline, *self._bars, self._dot):
-            if visible:
-                node.show()
-            else:
-                node.hide()
+        self._crosshair.set_visible(visible)
 
     def hit_feedback(self, now):
         """命中时准星张开一下并转为强调色，随后收回。"""
