@@ -13,7 +13,7 @@ import math
 
 import config
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QElapsedTimer,
-                            QLocale, QPointF, QRectF, Qt, QTimer, QUrl,
+                            QEvent, QLocale, QPointF, QRectF, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QDoubleValidator, QFont,
                            QFontMetrics, QPainter, QPainterPath, QPen,
@@ -73,7 +73,8 @@ RANGE_CARD_GAP = 16
 RANGE_HINT_Y = 410
 # 记录页：分类分段控件 + 可滚动记录卡片
 RECORDS_SEG_Y = 228
-RECORDS_SEG_W = 360
+RECORDS_SEG_W = 480
+RECORDS_DEL_W = 46.0
 RECORDS_TOP = 300
 RECORDS_CARD_H = 92
 RECORDS_CARD_GAP = 10
@@ -236,6 +237,16 @@ def _fmt_avg_time(value):
     return "—" if number is None else f"{number:.2f}s"
 
 
+def _fmt_error(value):
+    number = _record_number(value)
+    return "—" if number is None else f"{number:.2f}°"
+
+
+def _fmt_seconds(value):
+    number = _record_number(value)
+    return "—" if number is None else f"{number:.1f}s"
+
+
 class MainView(QWidget):
     """主界面：左侧竖排导航 + 内容区，进场时从镜头推近处落位。"""
 
@@ -342,6 +353,10 @@ class MainView(QWidget):
                                     tr("range.mode_click_desc"), self._range_page)
         self._click_card.clicked.connect(
             lambda: self.range_requested.emit("click", self._game.key))
+        self._track_card = ModeCard(tr("range.mode_track"),
+                                    tr("range.mode_track_desc"), self._range_page)
+        self._track_card.clicked.connect(
+            lambda: self.range_requested.emit("track", self._game.key))
 
         self._range_sens = StepperValue(
             float(self._sens_edit.text().strip()), self._game.low, self._game.high,
@@ -354,9 +369,14 @@ class MainView(QWidget):
         """记录页：标定 / 靶场 / 点小球三个分类用分段控件切换，列表自绘。"""
         self._records_page = QWidget(self)
         self._records_page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # 列表自绘在主界面上，但光标下的实际控件是这个铺满内容区的容器，
+        # 必须由它跟踪并转交鼠标位置，删除叉号的悬停态才会生效
+        self._records_page.setMouseTracking(True)
+        self._records_page.installEventFilter(self)
         self._records_page.hide()
         self._records = []
         self._records_cat = "calibration"
+        self._records_del_index = None
         self._records_scroll = 0.0
         self._records_target = 0.0
         self._records_anim = None
@@ -428,6 +448,7 @@ class MainView(QWidget):
         self._star_btn.setText(tr("home.star_github"))
         self._free_card.setText(tr("range.mode_free"), tr("range.mode_free_desc"))
         self._click_card.setText(tr("range.mode_click"), tr("range.mode_click_desc"))
+        self._track_card.setText(tr("range.mode_track"), tr("range.mode_track_desc"))
         self._records_seg.setOptions(self._records_options())
         self._convert_source_select.set_items(self._convert_source_items())
         self._convert_dpi_link.setText(
@@ -487,6 +508,10 @@ class MainView(QWidget):
             self._click_card.setGeometry(
                 int(m["panel_x"] - ox),
                 int(RANGE_MODES_TOP + RANGE_CARD_H + RANGE_CARD_GAP - oy),
+                card_w, RANGE_CARD_H)
+            self._track_card.setGeometry(
+                int(m["panel_x"] - ox),
+                int(RANGE_MODES_TOP + 2.0 * (RANGE_CARD_H + RANGE_CARD_GAP) - oy),
                 card_w, RANGE_CARD_H)
             self._range_sens.setGeometry(int(m["x0"] - ox), int(SENS_TOP - oy),
                                          SENS_W, INPUT_H)
@@ -1584,11 +1609,13 @@ class MainView(QWidget):
     def _records_options(self):
         return (("calibration", tr("records.tab_calibration")),
                 ("range", tr("records.tab_range")),
-                ("click", tr("records.tab_click")))
+                ("click", tr("records.tab_click")),
+                ("track", tr("records.tab_track")))
 
     def refresh_records(self):
         """重新读取本地记录（靶场/标定进程结束后调用）；停在记录页时立即重绘。"""
         self._records = record_store.load_records()
+        self._records_del_index = None
         self._clamp_records_scroll()
         self.update()
 
@@ -1604,6 +1631,58 @@ class MainView(QWidget):
         self._stop_scroll_anim(prefix)
         setattr(self, prefix + "_scroll", 0.0)
         setattr(self, prefix + "_target", 0.0)
+        if prefix == "_records":
+            self._records_del_index = None
+
+    def _records_list_rect(self):
+        x0 = RAIL_W + PAGE_PAD
+        return QRectF(x0, RECORDS_TOP, self.width() - PAGE_PAD - x0,
+                      self._records_visible_height())
+
+    def _record_card_rect(self, index):
+        list_rect = self._records_list_rect()
+        top = list_rect.top() + index * RECORDS_PITCH - self._records_scroll
+        return QRectF(list_rect.left(), top, list_rect.width(), RECORDS_CARD_H)
+
+    @staticmethod
+    def _record_delete_rect(card):
+        """记录卡片右上角删除按钮的命中区域。"""
+        cx = card.right() - 18.0 - 14.0
+        cy = card.top() + 26.0
+        return QRectF(cx - 15.0, cy - 15.0, 30.0, 30.0)
+
+    def _record_delete_at(self, pos):
+        """当前光标下的删除按钮对应的记录序号；不在记录页或未命中返回 None。"""
+        if self._active != 3 or self._switch_value is not None or pos is None:
+            return None
+        list_rect = self._records_list_rect()
+        if not list_rect.contains(pos):
+            return None
+        count = len(record_store.records_of(self._records_cat, self._records))
+        offset = pos.y() - list_rect.top() + self._records_scroll
+        index = int(offset // RECORDS_PITCH)
+        if index < 0 or index >= count:
+            return None
+        card = self._record_card_rect(index)
+        if not card.contains(pos):
+            return None
+        if not self._record_delete_rect(card).contains(pos):
+            return None
+        return index
+
+    def _delete_record_at(self, pos):
+        index = self._record_delete_at(pos)
+        if index is None:
+            return False
+        records = record_store.records_of(self._records_cat, self._records)
+        record_id = records[index].get("id")
+        if not record_id or not record_store.delete_record(record_id):
+            return False
+        self._records = record_store.load_records()
+        self._records_del_index = None
+        self._clamp_records_scroll()
+        self.update()
+        return True
 
     def _records_visible_height(self):
         return max(0.0, self.height() - RECORDS_BOTTOM_PAD - RECORDS_TOP)
@@ -1622,7 +1701,7 @@ class MainView(QWidget):
         self._records_target = self._records_scroll
 
     def _record_rows(self, kind):
-        """把某一类记录转成 (时间, 摘要, [(标签, 数值, 是否主指标), ...]) 列表。"""
+        """把某一类记录转成 (时间, 摘要, [(标签, 数值, 是否主指标), ...], id) 列表。"""
         rows = []
         for record in record_store.records_of(kind, self._records):
             data = record.get("data") or {}
@@ -1632,12 +1711,14 @@ class MainView(QWidget):
                 meta, metrics = self._calibration_row(data)
             elif kind == "range":
                 meta, metrics = self._range_row(data)
+            elif kind == "track":
+                meta, metrics = self._track_row(data)
             else:
                 meta, metrics = self._click_row(data)
             game = _game_of(data.get("game"))
             if game is not None:
                 meta = f"{game.name} · {meta}"
-            rows.append((stamp, meta, metrics))
+            rows.append((stamp, meta, metrics, record.get("id") or ""))
         return rows
 
     def _calibration_row(self, data):
@@ -1669,6 +1750,23 @@ class MainView(QWidget):
             (tr("records.m_counts"), _fmt_int(data.get("counts360")), False),
             (tr("records.m_bullet"), _fmt_speed(data.get("bullet_speed")), False),
             (tr("records.m_duration"), _fmt_duration(data.get("duration")), False),
+        ]
+        return meta, metrics
+
+    def _track_row(self, data):
+        verdict = data.get("verdict")
+        if verdict not in ("excellent", "good", "fair", "low"):
+            verdict = "low"
+        meta = tr("records.track_meta",
+                  verdict=tr(f"records.click_verdict_{verdict}"),
+                  duration=_fmt_int(data.get("duration"), suffix="s"))
+        metrics = [
+            (tr("records.m_fit"), _fmt_pct(data.get("fit_pct"), 1.0), True),
+            (tr("records.m_on_target"), _fmt_pct(data.get("on_target_ratio")), False),
+            (tr("records.m_error"), _fmt_error(data.get("avg_error")), False),
+            (tr("records.m_breaks"), _fmt_int(data.get("breaks")), False),
+            (tr("records.m_streak"), _fmt_seconds(data.get("longest_streak")), False),
+            (tr("records.m_sens"), _fmt_sens_opt(data.get("sens")), False),
         ]
         return meta, metrics
 
@@ -1722,27 +1820,32 @@ class MainView(QWidget):
 
         painter.save()
         painter.setClipRect(list_rect)
-        for index, (stamp, meta, metrics) in enumerate(rows):
+        for index, (stamp, meta, metrics, record_id) in enumerate(rows):
             top = list_rect.top() + index * RECORDS_PITCH - self._records_scroll
             if top + RECORDS_CARD_H < list_rect.top() - 1:
                 continue
             if top > list_rect.bottom() + 1:
                 break
             card = QRectF(list_rect.left(), top, list_rect.width(), RECORDS_CARD_H)
-            self._paint_record_card(painter, card, stamp, meta, metrics)
+            self._paint_record_card(
+                painter, card, stamp, meta, metrics,
+                can_delete=bool(record_id),
+                delete_hover=index == self._records_del_index)
         painter.restore()
 
         limit = self._records_max_scroll()
         if limit > 0.5:
             self._paint_records_scrollbar(painter, list_rect, len(rows), limit)
 
-    def _paint_record_card(self, painter, rect, stamp, meta, metrics):
-        """单条记录：左上时间、右上摘要，下方一排等宽指标（首个为主指标）。"""
+    def _paint_record_card(self, painter, rect, stamp, meta, metrics,
+                           can_delete=True, delete_hover=False):
+        """单条记录：左上时间、右上摘要与删除按钮，下方一排等宽指标。"""
         painter.setPen(QPen(QColor(theme.EDGE), 1))
         painter.setBrush(QColor(255, 255, 255, 4))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
 
         pad = 18.0
+        del_w = RECORDS_DEL_W if can_delete else 0.0
         painter.setFont(_mono_font(12))
         painter.setPen(QColor(theme.TEXT_DIM))
         painter.drawText(QPointF(rect.left() + pad, rect.top() + 27), stamp)
@@ -1750,12 +1853,12 @@ class MainView(QWidget):
         painter.setFont(ui_font(11))
         painter.setPen(QColor(theme.TEXT_FAINT))
         painter.drawText(QRectF(rect.left() + 150, rect.top() + 12,
-                                rect.width() - 150 - pad, 22),
+                                rect.width() - 150 - pad - del_w, 22),
                          Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                          meta)
 
         inner_left = rect.left() + pad
-        col_w = (rect.width() - pad * 2) / max(1, len(metrics))
+        col_w = (rect.width() - pad * 2 - del_w) / max(1, len(metrics))
         label_font = ui_font(10, QFont.Weight.Medium, 0.4)
         for index, (label, value, primary) in enumerate(metrics):
             cx = inner_left + index * col_w
@@ -1766,6 +1869,24 @@ class MainView(QWidget):
                                        else QFont.Weight.Normal))
             painter.setPen(QColor(theme.ACCENT_HI if primary else theme.TEXT))
             painter.drawText(QPointF(cx, rect.top() + 82), value)
+
+        if can_delete:
+            box = self._record_delete_rect(rect)
+            center = box.center()
+            color = (QColor(ERROR_COLOR).lighter(126) if delete_hover
+                     else QColor(theme.TEXT_FAINT))
+            if delete_hover:
+                painter.setPen(QPen(QColor(208, 101, 74, 130), 1.0))
+                painter.setBrush(QColor(208, 101, 74, 42))
+                painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+            pen = QPen(color, 2.2 if delete_hover else 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            arm = 5.0 if delete_hover else 4.5
+            painter.drawLine(QPointF(center.x() - arm, center.y() - arm),
+                             QPointF(center.x() + arm, center.y() + arm))
+            painter.drawLine(QPointF(center.x() - arm, center.y() + arm),
+                             QPointF(center.x() + arm, center.y() - arm))
 
     def _paint_records_scrollbar(self, painter, list_rect, count, limit):
         total = count * RECORDS_PITCH - RECORDS_CARD_GAP
@@ -1962,6 +2083,7 @@ class MainView(QWidget):
         self._notice_key = None
         if index == 3:
             self._records = record_store.load_records()
+            self._records_del_index = None
             self._clamp_records_scroll()
         if index == 4:
             self._clamp_convert_scroll()
@@ -1995,18 +2117,40 @@ class MainView(QWidget):
 
     # ---------- 鼠标交互 ----------
 
+    def _update_hover(self, pos):
+        """按主界面坐标刷新导航 / 设置 / 删除叉号的悬停态；pos 为 None 表示离场。"""
+        nav = self._nav_at(pos) if pos is not None else -1
+        hover = pos is not None and self._settings_rect().contains(pos)
+        del_hover = self._record_delete_at(pos) if pos is not None else None
+        if (nav == self._hover_nav and hover == self._hover_settings
+                and del_hover == self._records_del_index):
+            return
+        self._hover_nav = nav
+        self._hover_settings = hover
+        self._records_del_index = del_hover
+        interactive = (hover or del_hover is not None
+                       or (nav >= 0 and nav != self._active))
+        cursor = (Qt.CursorShape.PointingHandCursor if interactive
+                  else Qt.CursorShape.ArrowCursor)
+        self.setCursor(cursor)
+        records = getattr(self, "_records_page", None)
+        if records is not None:
+            records.setCursor(cursor)
+        self.update()
+
     def mouseMoveEvent(self, event):
-        pos = event.position()
-        nav = self._nav_at(pos)
-        hover = self._settings_rect().contains(pos)
-        if nav != self._hover_nav or hover != self._hover_settings:
-            self._hover_nav = nav
-            self._hover_settings = hover
-            interactive = hover or (nav >= 0 and nav != self._active)
-            self.setCursor(Qt.CursorShape.PointingHandCursor if interactive
-                           else Qt.CursorShape.ArrowCursor)
-            self.update()
+        self._update_hover(event.position())
         super().mouseMoveEvent(event)
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_records_page", None):
+            kind = event.type()
+            if kind == QEvent.Type.MouseMove:
+                local = event.position().toPoint()
+                self._update_hover(QPointF(self._records_page.mapTo(self, local)))
+            elif kind == QEvent.Type.Leave:
+                self._update_hover(None)
+        return super().eventFilter(obj, event)
 
     def _stop_scroll_anim(self, prefix):
         anim = getattr(self, prefix + "_anim", None)
@@ -2039,6 +2183,8 @@ class MainView(QWidget):
 
     def _on_scroll_value(self, attr, value):
         setattr(self, attr, float(value))
+        if attr == "_records_scroll" and self._records_del_index is not None:
+            self._records_del_index = None
         self.update()
 
     def wheelEvent(self, event):
@@ -2060,6 +2206,7 @@ class MainView(QWidget):
             if limit > 0.0 and delta:
                 step = delta / 120.0 * RECORDS_PITCH
                 target = max(0.0, min(self._records_target - step, limit))
+                self._records_del_index = None
                 self._scroll_to("_records", target)
                 event.accept()
                 return
@@ -2075,11 +2222,7 @@ class MainView(QWidget):
         super().wheelEvent(event)
 
     def leaveEvent(self, event):
-        if self._hover_settings or self._hover_nav != -1:
-            self._hover_settings = False
-            self._hover_nav = -1
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-            self.update()
+        self._update_hover(None)
         super().leaveEvent(event)
 
     def _blur_convert_edits(self):
@@ -2096,6 +2239,10 @@ class MainView(QWidget):
                 self.settings_requested.emit()
                 event.accept()
                 return
+            if self._active == 3 and self._switch_value is None:
+                if self._delete_record_at(pos):
+                    event.accept()
+                    return
             if self._active == 0 and self._switch_value is None:
                 board, _content = self._board_rects()
                 if board.contains(pos):

@@ -51,6 +51,10 @@ FIT_WEIGHTS = {
 VERDICT_EXCELLENT = 85.0
 VERDICT_GOOD = 70.0
 VERDICT_FAIR = 55.0
+# 反应分：平均反应（球出现到第一次移动鼠标）不慢于 REACTION_FAST 记满分，
+# 慢于 REACTION_SLOW 记零分，中间线性过渡
+REACTION_FAST = 0.18
+REACTION_SLOW = 0.55
 
 
 def _clamp(value, low=0.0, high=1.0):
@@ -117,6 +121,14 @@ class ClickBallRecord:
         }
 
 
+def reaction_score(avg_reaction):
+    """平均反应（秒）折算 0..1 的反应分；没有样本记 0。"""
+    if avg_reaction is None:
+        return 0.0
+    span = REACTION_SLOW - REACTION_FAST
+    return _clamp((REACTION_SLOW - float(avg_reaction)) / span)
+
+
 @dataclass
 class ClickSummary:
     sens: float
@@ -138,6 +150,7 @@ class ClickSummary:
     directness_score: float
     fit_pct: float
     verdict: str
+    reaction_score: float = 0.0
     records: list = field(default_factory=list)
     game: str = ""
 
@@ -166,6 +179,7 @@ class ClickSummary:
             },
             "fit_pct": round(self.fit_pct, 1),
             "verdict": self.verdict,
+            "reaction_score": round(self.reaction_score, 4),
         }
 
 
@@ -228,6 +242,7 @@ def summarize_click(records, shots, total, start_time, end_time, sens, game=""):
         directness_score=directness_score,
         fit_pct=fit_pct,
         verdict=fit_verdict(fit_pct),
+        reaction_score=reaction_score(avg_reaction),
         records=records,
         game=game,
     )

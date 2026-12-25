@@ -1,8 +1,8 @@
 """
 record_store
 训练记录的本地存储：~/.aimprint/data/records.json。
-标定（calibration）、靶场自由训练（range）、点小球（click）三类记录共用
-一份列表，新的在前；每条记录保留完整数据（灵敏度、射击数据等）。
+标定（calibration）、靶场自由训练（range）、点小球（click）、跟枪（track）
+四类记录共用一份列表，新的在前；每条记录保留完整数据（灵敏度、射击数据等）。
 只依赖标准库，主界面与各独立进程都能直接读写。
 
 Copyright (c) 2026 Lucrisect · github.com/Lucrisect
@@ -16,7 +16,7 @@ import uuid
 from src.core import paths
 
 RECORD_FILE = "records.json"
-KINDS = ("calibration", "range", "click")
+KINDS = ("calibration", "range", "click", "track")
 # 只留最近若干条，避免文件无限增长；满额后丢弃最旧的记录
 MAX_RECORDS = 200
 
@@ -103,3 +103,19 @@ def records_of(kind, records=None):
     if records is None:
         records = load_records()
     return [record for record in records if record.get("kind") == kind]
+
+
+def delete_record(record_id):
+    """按 id 删除一条记录；找不到或写盘失败返回 False。"""
+    if not record_id:
+        return False
+    records = load_records()
+    kept = [record for record in records if record.get("id") != record_id]
+    if len(kept) == len(records):
+        return False
+    try:
+        _write(kept)
+    except OSError as error:
+        print(f"[records] 保存记录失败：{error}")
+        return False
+    return True

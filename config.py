@@ -6,7 +6,7 @@ Copyright (c) 2026 Lucrisect · github.com/Lucrisect
 """
 
 APP_NAME = "AimPrint"
-APP_VERSION = "1.0.0.0"
+APP_VERSION = "1.0.1.0"
 APP_VERSION_PREFIX = ""
 APP_AUTHOR = "Lucrisect"
 APP_COPYRIGHT = "Copyright (c) 2026 Lucrisect"

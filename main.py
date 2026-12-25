@@ -71,7 +71,7 @@ def range_command(sens, mode="free", lang="zh_CN", game=None):
 
     Nuitka 打包后 sys.executable 指向包内并不存在的 python.exe，直接启动会报
     “系统找不到指定的文件”；打包态要用当前 exe 本身（sys.argv[0]）。
-    mode 为 free（自由训练）或 click（点小球）；lang 决定点小球界面文案；
+    mode 为 free（自由训练）/ click（点小球）/ track（跟枪）；lang 决定检验界面文案；
     game 为标定分类（游戏口径），决定视角与 counts/360 的换算。
     """
     args = ["--sens", f"{sens:.6g}", "--mode", mode, "--lang", lang]
