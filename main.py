@@ -83,11 +83,13 @@ def range_command(sens, mode="free", lang="zh_CN", game=None):
     return sys.executable, ["-m", "src.range"] + args, root
 
 
-def calib_command(sens, dpi, lang):
+def calib_command(sens, dpi, lang, game=None):
     """构造标定引导进程：返回 (程序, 参数, 工作目录)。"""
     args = ["--sens", f"{sens:.6g}", "--lang", lang]
     if dpi is not None:
         args += ["--dpi", f"{dpi:.6g}"]
+    if game:
+        args += ["--game", game]
     if is_compiled():
         return os.path.abspath(sys.argv[0]), ["--calibrate"] + args, None
     root = os.path.dirname(os.path.abspath(__file__))
@@ -239,13 +241,13 @@ def main():
         if crashed:
             main_view.show_notice("home.notice_launch_failed")
 
-    def start_range(mode="free"):
+    def start_range(mode="free", game=None):
         # 另起进程进入全屏靶场，主窗口先让开；靶场退出后恢复
         nonlocal range_proc
         if range_proc is not None and range_proc.state() != QProcess.ProcessState.NotRunning:
             return
         sens, _dpi = settings.load_calibration_start()
-        game = settings.load_calibration_game()
+        game = game or settings.load_calibration_game()
         program, args, workdir = range_command(sens, mode, i18n.get_language(), game)
         proc = QProcess(window)
         if workdir:
@@ -278,12 +280,12 @@ def main():
         if crashed:
             main_view.show_notice("home.notice_calib_failed")
 
-    def start_calibration(sens, dpi):
+    def start_calibration(sens, dpi, game=None):
         # 另起进程进入全屏标定引导；主窗口先让开，结束后恢复并刷新基准
         nonlocal calib_proc
         if calib_proc is not None and calib_proc.state() != QProcess.ProcessState.NotRunning:
             return
-        program, args, workdir = calib_command(sens, dpi, i18n.get_language())
+        program, args, workdir = calib_command(sens, dpi, i18n.get_language(), game)
         proc = QProcess(window)
         if workdir:
             proc.setWorkingDirectory(workdir)

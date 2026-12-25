@@ -174,6 +174,14 @@ def _result_token(data):
             data.get("suggested_dpi"))
 
 
+def _game_of(key):
+    """按分类键取游戏口径；旧记录没有 game 或键未知时返回 None。"""
+    for game in games.GAMES:
+        if game.key == key:
+            return game
+    return None
+
+
 def _record_number(value):
     """记录里的数值字段转 float；缺失或非法时返回 None，显示为占位符。"""
     if isinstance(value, bool) or value is None:
@@ -233,8 +241,8 @@ class MainView(QWidget):
     """主界面：左侧竖排导航 + 内容区，进场时从镜头推近处落位。"""
 
     settings_requested = Signal()
-    calibration_requested = Signal(float, object)
-    range_requested = Signal(str)
+    calibration_requested = Signal(float, object, str)
+    range_requested = Signal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -329,10 +337,12 @@ class MainView(QWidget):
 
         self._free_btn = RowButton(tr("range.mode_free"), self._range_page,
                                    arrow=True)
-        self._free_btn.clicked.connect(lambda: self.range_requested.emit("free"))
+        self._free_btn.clicked.connect(
+            lambda: self.range_requested.emit("free", self._game.key))
         self._click_btn = RowButton(tr("range.mode_click"), self._range_page,
                                     arrow=True)
-        self._click_btn.clicked.connect(lambda: self.range_requested.emit("click"))
+        self._click_btn.clicked.connect(
+            lambda: self.range_requested.emit("click", self._game.key))
 
         self._layout_home()
 
@@ -360,10 +370,9 @@ class MainView(QWidget):
         self._convert_target = 0.0
         self._convert_anim = None
 
-        start_sens, start_dpi = settings.load_calibration_start()
-        game = games.by_key(settings.load_calibration_game())
-        if start_sens is None or not (game.low <= start_sens <= game.high):
-            start_sens = game.default
+        start_sens = float(self._sens_edit.text().strip())
+        start_dpi = settings.load_calibration_start()[1]
+        game = self._game
         baseline = self._load_baseline()
         counts = baseline.get("counts") if baseline else None
         # 有标定基准就从 counts/360 起步；还没标定就先用当前分类的起点灵敏度
@@ -517,13 +526,14 @@ class MainView(QWidget):
         return [(game.key, game.name) for game in games.GAMES]
 
     def _set_game(self, key):
-        """切分类：起点灵敏度换成该游戏的默认值，提示行清空。"""
+        """切分类：起点灵敏度换成该游戏的默认值，换算页口径跟着换，提示行清空。"""
         game = games.by_key(key)
         self._game_select.set_key(game.key)
         if game.key == self._game.key:
             return
         self._game = game
         self._sens_edit.setText(_format_sens(game.default))
+        self._sync_convert_game(game)
         self._notice_key = None
         self._set_field_error(self._sens_edit, False)
         dpi = None
@@ -539,6 +549,17 @@ class MainView(QWidget):
             # 配置写不进去不影响本次切换，只是下次启动不记得这个分类
             print(f"[main] 保存标定分类失败：{error}")
         self.update()
+
+    def _sync_convert_game(self, game):
+        """全局分类切换后，换算页若停在游戏口径就跟着换，保持同一物理灵敏度。"""
+        if self._convert_source == CONVERT_COUNTS:
+            return
+        result, valid, _dpi_ok = self._convert_state()
+        counts = (result.counts360 if valid and result is not None
+                  else game.counts_per_360(game.default))
+        self._convert_source = game.key
+        self._convert_source_select.set_key(game.key)
+        self._convert_edit.setText(_format_sens(game.sens_for_counts(counts)))
 
     @staticmethod
     def _set_field_error(edit, error):
@@ -599,7 +620,7 @@ class MainView(QWidget):
         settings.save_calibration_start(sens, dpi, self._game.key)
         self._notice_key = "home.calib_starting"
         self.update()
-        self.calibration_requested.emit(sens, dpi)
+        self.calibration_requested.emit(sens, dpi, self._game.key)
 
     def _load_baseline(self):
         """最近一次标定结果：读本地保存的汇总，转成面板需要的字段。"""
@@ -613,11 +634,16 @@ class MainView(QWidget):
             counts = float(counts)
         except (TypeError, ValueError):
             return None
+        if counts <= 0:
+            return None
+        last_game = _game_of(data.get("game"))
         return {
             "counts": counts,
-            "sens": data.get("suggested_sens"),
+            # 等价灵敏度按当前全局分类的口径换算；counts/360 与分类无关
+            "sens": self._game.sens_for_counts(counts),
             "cm360": data.get("cm360"),
             "last": data.get("finished_label"),
+            "last_game": last_game.name if last_game is not None else "",
         }
 
     def refresh_baseline(self):
@@ -638,8 +664,15 @@ class MainView(QWidget):
         data = self._baseline
         if not isinstance(data, dict) or not data.get("applied"):
             return
-        sens = _positive_number(data.get("suggested_sens"))
-        if sens is None:
+        game = _game_of(data.get("game"))
+        counts = _record_number(data.get("counts360"))
+        if (game is not None and game.key != self._game.key
+                and counts is not None and counts > 0):
+            # 标定时的分类与当前全局分类不同：按 counts 换算成当前分类的值
+            sens = self._game.sens_for_counts(counts)
+        else:
+            sens = _positive_number(data.get("suggested_sens"))
+        if sens is None or sens <= 0:
             return
         dpi = _positive_number(data.get("suggested_dpi"))
         self._sens_edit.setText(_format_sens(sens))
@@ -1414,7 +1447,7 @@ class MainView(QWidget):
 
         sens = data.get("sens") if data else None
         self._paint_baseline_row(painter, left, right, top + 168,
-                                 tr("home.equiv_sens"),
+                                 tr("home.equiv_sens", game=self._game.name),
                                  _format_sens(sens) if sens is not None else "—",
                                  muted=sens is None)
 
@@ -1435,6 +1468,8 @@ class MainView(QWidget):
         painter.setPen(QColor(theme.TEXT_DIM))
         painter.drawText(QPointF(left, top + 266), tr("home.last_calibration"))
         last = data.get("last") if data else None
+        if last and data.get("last_game"):
+            last = f"{data['last_game']} · {last}"
         painter.setFont(_mono_font(12, QFont.Weight.DemiBold))
         painter.setPen(QColor(theme.TEXT_DIM if not last else theme.TEXT))
         painter.drawText(QRectF(left, top + 250, right - left, 20),
@@ -1478,7 +1513,8 @@ class MainView(QWidget):
         else:
             color = QColor(theme.TEXT_FAINT)
             sens, _dpi = settings.load_calibration_start()
-            text = tr("range.sens_hint", sens=_format_sens(sens))
+            text = tr("range.sens_hint", sens=_format_sens(sens),
+                      game=self._game.name)
         painter.setPen(color)
         painter.drawText(QPointF(x0, RANGE_HINT_Y), text)
 
@@ -1537,6 +1573,9 @@ class MainView(QWidget):
                 meta, metrics = self._range_row(data)
             else:
                 meta, metrics = self._click_row(data)
+            game = _game_of(data.get("game"))
+            if game is not None:
+                meta = f"{game.name} · {meta}"
             rows.append((stamp, meta, metrics))
         return rows
 

@@ -87,9 +87,10 @@ def _dot_texture():
 
 class RangeHud:
     def __init__(self, base, label_font, mono_font, ui_font=None,
-                 ui_is_cjk=False, lang="zh_CN"):
+                 ui_is_cjk=False, lang="zh_CN", game=""):
         self._base = base
         self._lang = lang
+        self._game = str(game or "")
         self._ui_font = ui_font or label_font
         self._ui_is_cjk = bool(ui_is_cjk)
         self._white = _white_texture()
@@ -119,10 +120,15 @@ class RangeHud:
 
         # ---------- 右上：LIVE + 场馆信息 ----------
         bay_text = tr_text(lang, "free_bay")
+        bay_font = label_font
+        if self._game:
+            bay_text = f"{self._game} · {bay_text}"
+            # 中文分类名 label_font 渲染不了，换用能显示中文的字体
+            bay_font = self._ui_font
         live_text = tr_text(lang, "free_live")
         self._text(bay_text, right, y(58), S_STATUS, DIM,
-                   label_font, TextNode.ARight)
-        status_w = _text_width(bay_text, label_font, S_STATUS)
+                   bay_font, TextNode.ARight)
+        status_w = _text_width(bay_text, bay_font, S_STATUS)
         live_w = _text_width(live_text, label_font, S_STATUS)
         live_x = right - status_w - 26.0 * PX - live_w
         self._text(live_text, live_x, y(58), S_STATUS, BONE, label_font,

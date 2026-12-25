@@ -143,7 +143,8 @@ class RangeApp(ShowBase):
             self.scene.update(0.0)
             self.renderer = RangeRenderer(self, self.scene, self.viewmodel)
             self.hud = RangeHud(self, self._font_label, self._font_mono,
-                                self._font_ui, self._cjk_ok, self._lang)
+                                self._font_ui, self._cjk_ok, self._lang,
+                                game=self.game.name)
         else:
             # 点小球用标定的方格房间，不是自由训练的靶场大厅
             self.scene = ClickScene(self.render, self.loader)
@@ -151,7 +152,8 @@ class RangeApp(ShowBase):
             self.renderer = CalibRenderer(self, self.viewmodel)
             self.click_hud = ClickHud(self, self._font_label, self._font_mono,
                                       self._font_ui, self._cjk_ok,
-                                      self._lang, self.sens, yaw=self.yaw)
+                                      self._lang, self.sens, yaw=self.yaw,
+                                      game=self.game.name)
 
         self.pause_menu = PauseMenu(
             self, self._font_label, self._font_ui,
@@ -383,7 +385,7 @@ class RangeApp(ShowBase):
         self._recoil = 0.0
         self._apply_camera()
         self.click_session = ClickSession(self._click_total, self.sens,
-                                          yaw=self.yaw)
+                                          yaw=self.yaw, game=self.game.key)
         ball = self.click_session.start(self._now(), 0.0, 0.0)
         self.scene.place_click_ball(ball.yaw, ball.pitch)
         self.click_hud.start_run(self._click_total, self.sens,
@@ -477,6 +479,7 @@ class RangeApp(ShowBase):
         hits = self._hits
         record_store.add_record("range", {
             "sens": round(self.sens, 4),
+            "game": self.game.key,
             "counts360": round(360.0 / (self.sens * self.yaw), 2),
             "bullet_speed": round(self.bullet_speed, 1),
             "shots": shots,
