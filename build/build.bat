@@ -36,7 +36,12 @@ echo Publisher : %APPAUTHOR% (%APPCOPYRIGHT%)
 echo Panda3D   : %P3DIR%
 echo Icon      : icon.ico
 
-python -u -m nuitka --standalone --assume-yes-for-downloads --windows-console-mode=disable --noinclude-pytest-mode=nofollow --noinclude-setuptools-mode=nofollow --noinclude-unittest-mode=nofollow --enable-plugin=pyside6 --include-package=direct --include-package=panda3d %P3DATA% --windows-icon-from-ico="icon.ico" --company-name="%APPAUTHOR%" --product-name="%APPNAME%" --file-description="%APPNAME%" --product-version="%APPVER%" --file-version="%APPVER%" --copyright="%APPCOPYRIGHT%" --include-data-file="icon.ico"="icon.ico" --include-data-dir="assets=assets" --output-dir="build\dist" --output-filename="%APPNAME%.exe" --remove-output --show-progress --jobs=4 --zig main.py
+REM Use the MSVC toolchain (cl); zig is not compatible with Nuitka 4.4.1.
+REM CI release pins cl 14.5; local builds use the newest installed MSVC.
+set "MSVC_OPT=--msvc=latest"
+if /i "%~1"=="ci" set "MSVC_OPT=--msvc=14.5"
+
+python -u -m nuitka --standalone --assume-yes-for-downloads --windows-console-mode=disable --noinclude-pytest-mode=nofollow --noinclude-setuptools-mode=nofollow --noinclude-unittest-mode=nofollow --enable-plugin=pyside6 --include-package=direct --include-package=panda3d %P3DATA% --windows-icon-from-ico="icon.ico" --company-name="%APPAUTHOR%" --product-name="%APPNAME%" --file-description="%APPNAME%" --product-version="%APPVER%" --file-version="%APPVER%" --copyright="%APPCOPYRIGHT%" --include-data-file="icon.ico"="icon.ico" --include-data-dir="assets=assets" --output-dir="build\dist" --output-filename="%APPNAME%.exe" --remove-output --show-progress --jobs=4 %MSVC_OPT% main.py
 if errorlevel 1 (
   echo [ERROR] build failed
   exit /b 1
